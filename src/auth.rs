@@ -494,7 +494,7 @@ impl IntoResponse for AuthError {
         if is_auth_challenge {
             resp.headers_mut().insert(
                 axum::http::header::WWW_AUTHENTICATE,
-                axum::http::HeaderValue::from_static("Bearer"),
+                crate::oauth::challenge(),
             );
         }
         if let Some(secs) = retry_after
@@ -548,7 +548,11 @@ pub async fn require_bearer(
     let session = session_from_headers(req.headers())?;
     let epoch = epoch_from_headers(req.headers())?;
 
-    let mut ctx = resolve_token(&state.pool, &raw).await?;
+    let mut ctx = if raw.starts_with("acso_") {
+        crate::oauth::resolve(&state.pool, &raw).await?
+    } else {
+        resolve_token(&state.pool, &raw).await?
+    };
     match ctx.session_id {
         // An agent token: the header *is* the session, as it always was.
         None => ctx.session = session,

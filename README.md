@@ -167,6 +167,8 @@ variables below. `TRAEFIK_NETWORK` names an existing overlay instead of
 `edge`.) The bus is stateless — scale `bus` replicas freely behind the
 routing mesh.
 
+For ChatGPT, see [OAuth for MCP](docs/mcp-oauth.md). This fork supports optional dynamic client registration and authorization code with PKCE.
+
 The server listens on `0.0.0.0:8787` (`BUS_BIND`), migrates the database on
 startup (`BUS_AUTO_MIGRATE`, on by default) and exposes:
 

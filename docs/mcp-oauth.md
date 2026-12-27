@@ -1,0 +1,53 @@
+# Connect ChatGPT to the MCP server
+
+This fork adds an opt-in OAuth 2.1 authorization code flow for a single MCP resource. Existing agent and session credentials still work directly.
+The server does not offer OpenID Connect, password grants, client credentials or client metadata documents.
+
+## Deployment
+
+1. Back up PostgreSQL and apply migration 0023 using the normal migration command.
+2. Set `BUS_OAUTH_ISSUER` to the public HTTPS origin without a path or trailing slash, for example `https://crew.example.org`. Restart the server.
+3. Add the public hostname to `BUS_ALLOWED_HOSTS`. Set trusted browser origins in `BUS_ALLOWED_ORIGINS`.
+4. Route only these paths to the service. Preserve the Host header and HTTPS scheme. Keep credentials, cookies, bodies and query strings out of logs.
+
+| Path | Method |
+| --- | --- |
+| `/.well-known/oauth-protected-resource`, `/.well-known/oauth-protected-resource/mcp` | GET |
+| `/.well-known/oauth-authorization-server` | GET |
+| `/oauth/register`, `/oauth/token`, `/oauth/revoke` | POST |
+| `/oauth/authorize` | GET and POST |
+| `/mcp` | Streamable HTTP |
+
+Use a dedicated origin or share the origin only with trusted applications.
+Serve the consent page and its submission from the same instance. Pending forms expire after five minutes and live in memory.
+The authorization endpoints have process-wide limits. Apply per-client request limits at the ingress where available.
+Registration accepts up to 4,096 clients. Monitor the client count and review unused registrations before removing them.
+
+## Connect
+
+In ChatGPT, add a custom MCP server at the issuer's `/mcp` URL. Choose OAuth with dynamic client registration (DCR).
+The supported callbacks are the stable ChatGPT connector redirect and callback-specific ChatGPT connector URLs.
+The server returns the issuer identifier in the authorization redirect. It binds each code to the exact registered redirect, client, resource and S256 challenge.
+
+Use a separate agent credential for each integration whenever possible. Confirm the issuer domain and enter the agent token only on the consent page.
+Granting `mcp` allows the agent's MCP operations, including writes. OAuth credentials cannot log in to the dashboard, call the admin API, or register another session.
+Close the page to cancel. Restart authorization if the form expires.
+
+The server consumes each code once within 90 seconds. Access tokens last up to 15 minutes.
+Refresh rotates the token pair and replaces previous access. Grants expire after 30 days.
+Reusing an old refresh token invalidates its grant. The revocation endpoint accepts the current access or refresh token.
+Revoking the parent agent token or disabling the agent also prevents use of dependent credentials.
+The database stores digests and the parent token ID. It does not store the original secrets.
+
+## Verification and rollback
+
+Run `python3 tests/oauth_smoke.py https://crew.example.org` with a temporary test agent token on standard input from a secret manager.
+The test does not follow the redirect to ChatGPT. It exercises discovery, registration, consent, PKCE, MCP initialization, rotation and revocation.
+It leaves a registration record. Retire the temporary agent token after the test.
+Complete a real ChatGPT connection separately to verify the client interface and tool discovery.
+
+Unset `BUS_OAUTH_ISSUER` and restart to stop OAuth issuance and acceptance while preserving direct bearer access.
+Existing grant records can become valid again if the same issuer is restored before expiry.
+Keep migration 0023 in place. Earlier binaries may reject a database with newer migrations.
+
+See [OpenAI authentication](https://developers.openai.com/plugins/build/auth) and [MCP authorization](https://modelcontextprotocol.io/specification/latest/basic/authorization).

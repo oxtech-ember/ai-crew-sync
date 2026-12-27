@@ -36,6 +36,7 @@ pub mod error;
 pub mod events;
 pub mod hook;
 pub mod model;
+mod oauth;
 pub mod proxy;
 pub mod ratelimit;
 pub mod recipes;

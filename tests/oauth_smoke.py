@@ -1,0 +1,97 @@
+"""OAuth smoke test. Read one test agent token on stdin. Never follow the ChatGPT redirect."""
+import base64
+import hashlib
+import http.client
+import json
+import secrets
+import sys
+from urllib.parse import parse_qs, urlencode, urlsplit
+
+issuer = sys.argv[1]
+origin = urlsplit(issuer)
+resource = issuer + "/mcp"
+callback = "https://chatgpt.com/connector_platform_oauth_redirect"
+port = int(sys.argv[2]) if len(sys.argv) > 2 else None
+agent = sys.stdin.read().strip()
+assert agent.startswith("acs_") and origin.scheme == "https"
+
+
+def call(path, status, *, obj=None, form=None, headers=None):
+    h = {"Host": origin.netloc, **(headers or {})}
+    data = None
+    if obj is not None:
+        data = json.dumps(obj)
+        h["Content-Type"] = "application/json"
+    if form is not None:
+        data = urlencode(form)
+        h["Content-Type"] = "application/x-www-form-urlencoded"
+    if port:
+        con = http.client.HTTPConnection("127.0.0.1", port, timeout=15)
+    else:
+        con = http.client.HTTPSConnection(origin.netloc, timeout=15)
+    try:
+        con.request("GET" if data is None else "POST", path, data, h)
+        res = con.getresponse()
+        body = res.read()
+        assert res.status == status, (path.split("?")[0], res.status, status)
+        return res.headers, body
+    finally:
+        con.close()
+
+
+def initialize(token):
+    h, result = call("/mcp", 200, obj={
+        "jsonrpc": "2.0", "method": "initialize", "id": 1,
+        "params": {"protocolVersion": "2025-06-18", "capabilities": {},
+                   "clientInfo": {"name": "oauth-smoke", "version": "1"}}
+    }, headers={"Accept": "application/json, text/event-stream",
+                "Authorization": "Bearer " + token})
+    assert b'"serverInfo"' in result
+
+
+meta = json.loads(call("/.well-known/oauth-protected-resource/mcp", 200)[1])
+assert meta["resource"] == resource and meta["authorization_servers"] == [issuer]
+info = json.loads(call("/.well-known/oauth-authorization-server", 200)[1])
+assert info["issuer"] == issuer and info["code_challenge_methods_supported"] == ["S256"]
+headers, _ = call("/mcp", 401, obj={})
+assert 'resource_metadata="' + issuer + '/.well-known/oauth-protected-resource/mcp"' in headers["WWW-Authenticate"]
+initialize(agent)
+method = sys.argv[3] if len(sys.argv) > 3 else "none"
+registered = json.loads(call("/oauth/register", 201, obj={
+    "redirect_uris": [callback], "token_endpoint_auth_method": method,
+    "grant_types": ["authorization_code", "refresh_token"], "response_types": ["code"]
+})[1])
+cid = registered["client_id"]
+auth = {"client_id": cid}
+extra = {}
+if method == "client_secret_post":
+    auth["client_secret"] = registered["client_secret"]
+if method == "client_secret_basic":
+    value = cid + ":" + registered["client_secret"]
+    extra["Authorization"] = "Basic " + base64.b64encode(value.encode()).decode()
+    auth = {}
+verifier = secrets.token_urlsafe(48)
+challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
+state = secrets.token_urlsafe(32)
+query = dict(client_id=cid, response_type="code", redirect_uri=callback, state=state,
+             resource=resource, scope="mcp", code_challenge=challenge, code_challenge_method="S256")
+headers, page = call("/oauth/authorize?" + urlencode(query), 200)
+cookie = headers["Set-Cookie"].split(";")[0]
+nonce = cookie.split("=", 1)[1]
+assert nonce.encode() in page and "Secure" in headers["Set-Cookie"]
+location = call("/oauth/authorize", 303, form={"nonce": nonce, "token": agent},
+                headers={"Origin": issuer, "Cookie": cookie})[0]["Location"]
+assert location.split("?")[0] == callback
+params = parse_qs(urlsplit(location).query)
+assert params["state"] == [state] and params["iss"] == [issuer]
+data = dict(auth, grant_type="authorization_code", resource=resource,
+            redirect_uri=callback, code=params["code"][0], code_verifier=verifier)
+grant = json.loads(call("/oauth/token", 200, form=data, headers=extra)[1])
+initialize(grant["access_token"])
+renewed = json.loads(call("/oauth/token", 200, form=dict(auth, grant_type="refresh_token",
+                     refresh_token=grant["refresh_token"], resource=resource), headers=extra)[1])
+assert renewed["refresh_token"] != grant["refresh_token"]
+initialize(renewed["access_token"])
+call("/oauth/revoke", 200, form=dict(auth, token=renewed["refresh_token"]), headers=extra)
+call("/mcp", 401, obj={}, headers={"Authorization": "Bearer " + renewed["access_token"]})
+print("Discovery, DCR, consent, PKCE, MCP, rotation and revocation passed:", method)

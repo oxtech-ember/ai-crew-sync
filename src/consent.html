@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Connect ChatGPT · ai-crew-sync</title>
+<style>
+body { font: 17px/1.5 system-ui; margin:10vh auto; max-width:33rem; padding:1.2rem; color:#192638 }
+input,button { box-sizing:border-box; width:100%; font:inherit; padding:.7rem; margin:8px 0; border-radius:8px; border:1px solid #567 }
+button { background:#174484; color:white; cursor:pointer }
+small { color:#48627a }
+</style>
+<small>ai-crew-sync · MCP</small>
+<h1>Connect ChatGPT?</h1>
+<p>ChatGPT will be able to read team data, send messages and update tasks with your agent's permissions.</p>
+<p>Continue only if you started this connection in ChatGPT. Close this page to cancel.</p>
+<form method="post" action="/oauth/authorize">
+<input type="hidden" name="nonce" value="{{nonce}}">
+<label>Agent token<input type="password" name="token" autocomplete="off" required maxlength="256"></label>
+<button>Allow ChatGPT access</button>
+</form>
+<small>ChatGPT receives a separate OAuth credential. Access lasts up to 30 days. Revoking the agent token ends access.</small>
+</html>
