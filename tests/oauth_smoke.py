@@ -101,6 +101,18 @@ def chat_sessions(token):
     web = whoami(token, {"openai/session": "web-chat"})
     assert web["session_source"] == "openai/session" and not web["thread_id_present"]
     assert web["session"] and not web.get("session_identity")
+    def claude(chat, call_id):
+        return whoami(token, {"com.anthropic/session": chat, "claudecode/toolUseId": call_id})
+    a = claude("chat-a", "first")
+    b = claude("chat-b", "second")
+    assert a["session_source"] == "com.anthropic/session" and not a["thread_id_present"]
+    assert a["agent_id"] == b["agent_id"] == first["agent_id"]
+    assert a["session"] and b["session"] and a["session"] != b["session"]
+    assert "chat-a" not in a["session"] and not a.get("session_identity")
+    assert claude("chat-a", "third")["session"] == a["session"]
+    assert whoami(token, {"claudecode/toolUseId": "other"})["session"] is None
+    assert whoami(token, {"com.anthropic/session": {}})["session"] is None
+    assert whoami(token, {"com.anthropic/session": "chat-a"}, "manual")["session"] == "manual"
     assert whoami(token, {"threadId": "conversation-one"}, "manual")["session"] == "manual"
     assert whoami(token, {"threadId": "  ", "progressToken": 7})["session"] is None
     return first["session"]

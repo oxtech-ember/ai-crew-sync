@@ -159,6 +159,7 @@ fn conversation_id(meta: &rmcp::model::RequestMetaObject) -> Option<(&'static st
     [
         "threadId",
         "openai/session",
+        "com.anthropic/session",
         "antigravity.google/conversation_id",
     ]
     .into_iter()

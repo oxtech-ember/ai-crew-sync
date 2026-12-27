@@ -1078,7 +1078,8 @@ identifier in `params._meta` wins, in this order:
 
 1. `threadId` (Codex clients that supply it)
 2. [`openai/session`](https://developers.openai.com/plugins/reference)
-3. `antigravity.google/conversation_id`
+3. `com.anthropic/session` (Claude clients that supply a conversation string)
+4. `antigravity.google/conversation_id`
 
 The server uses the proxy's deterministic `s-…` label without storing the raw
 conversation ID. This separates presence, claims, locks and inbox cursors
