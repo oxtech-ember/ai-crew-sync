@@ -1,4 +1,4 @@
-# Connect ChatGPT to the MCP server
+# Connect ChatGPT or Claude to the MCP server
 
 This fork adds an opt-in OAuth 2.1 authorization code flow for a single MCP resource. Existing agent and session credentials still work directly.
 The server does not offer OpenID Connect, password grants, client credentials or client metadata documents.
@@ -28,7 +28,10 @@ Registration accepts up to 4,096 clients. Monitor the client count and review un
 ## Connect
 
 In ChatGPT, add a custom MCP server at the issuer's `/mcp` URL. Choose OAuth with dynamic client registration (DCR).
-The supported callbacks are the stable ChatGPT connector redirect and callback-specific ChatGPT connector URLs.
+In [Claude](https://support.claude.com/en/articles/11175166-get-started-with-custom-connectors-using-remote-mcp), add a custom connector at the same URL.
+Choose OAuth and **Automatic registration (DCR)**. Leave the client ID and client secret empty.
+Use the exact Claude callback `https://claude.ai/api/mcp/auth_callback`. ChatGPT uses its stable connector redirect or a connector-specific callback.
+The consent page identifies the destination from its registered callback.
 The server returns the issuer identifier in the authorization redirect. It binds each code to the exact registered redirect, client, resource and S256 challenge.
 
 Use a separate agent credential for each integration whenever possible. Confirm the issuer domain and enter the agent token only on the consent page.
@@ -44,9 +47,9 @@ The database stores digests and the parent token ID. It does not store the origi
 ## Verification and rollback
 
 Run `python3 tests/oauth_smoke.py https://crew.example.org` with a temporary test agent token on standard input from a secret manager.
-The test does not follow the redirect to ChatGPT. It exercises discovery, registration, consent, PKCE, MCP initialization, rotation and revocation.
+For Claude on a local test instance append the port, authentication method and client name, for example `8787 none Claude`. The test stops before following the client redirect. It exercises discovery, registration, consent, PKCE, MCP initialization, rotation and revocation.
 It leaves a registration record. Retire the temporary agent token after the test.
-Complete a real ChatGPT connection separately to verify the client interface and tool discovery.
+Complete a real connection in each client separately to verify the client interface and tool discovery.
 
 Unset `BUS_OAUTH_ISSUER` and restart to stop OAuth issuance and acceptance while preserving direct bearer access.
 Existing grant records can become valid again if the same issuer is restored before expiry.

@@ -1,4 +1,4 @@
-"""OAuth smoke test. Read one test agent token on stdin. Never follow the ChatGPT redirect."""
+"""OAuth smoke test. Read one test agent token on stdin. Never follow the client redirect."""
 import base64
 import hashlib
 import http.client
@@ -10,7 +10,9 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 issuer = sys.argv[1]
 origin = urlsplit(issuer)
 resource = issuer + "/mcp"
-callback = "https://chatgpt.com/connector_platform_oauth_redirect"
+client_name = sys.argv[4] if len(sys.argv) > 4 else "ChatGPT"
+callback = {"ChatGPT": "https://chatgpt.com/connector_platform_oauth_redirect",
+            "Claude": "https://claude.ai/api/mcp/auth_callback"}[client_name]
 port = int(sys.argv[2]) if len(sys.argv) > 2 else None
 agent = sys.stdin.read().strip()
 assert agent.startswith("acs_") and origin.scheme == "https"
@@ -80,6 +82,7 @@ headers, page = call("/oauth/authorize?" + urlencode(query), 200)
 assert headers.get_all("Referrer-Policy") == ["strict-origin"]
 cookie = headers["Set-Cookie"].split(";")[0]
 nonce = cookie.split("=", 1)[1]
+assert ("Connect " + client_name + "?").encode() in page
 assert nonce.encode() in page and "Secure" in headers["Set-Cookie"]
 location = call("/oauth/authorize", 303, form={"nonce": nonce, "token": agent},
                 headers={"Origin": issuer, "Cookie": cookie})[0]["Location"]
@@ -96,4 +99,4 @@ assert renewed["refresh_token"] != grant["refresh_token"]
 initialize(renewed["access_token"])
 call("/oauth/revoke", 200, form=dict(auth, token=renewed["refresh_token"]), headers=extra)
 call("/mcp", 401, obj={}, headers={"Authorization": "Bearer " + renewed["access_token"]})
-print("Discovery, DCR, consent, PKCE, MCP, rotation and revocation passed:", method)
+print("Discovery, DCR, consent, PKCE, MCP, rotation and revocation passed:", client_name, method)

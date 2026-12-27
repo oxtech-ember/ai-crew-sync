@@ -1,4 +1,4 @@
-//! Optional single-resource OAuth provider. ChatGPT callbacks only.
+//! Optional single-resource OAuth provider. ChatGPT and Claude web callbacks only.
 use crate::{
     auth::{self, AuthCtx, AuthError},
     ratelimit::RateLimiter,
@@ -27,6 +27,7 @@ use uuid::Uuid;
 
 const META: &str = "/.well-known/oauth-protected-resource/mcp";
 const SCOPE: &str = "mcp";
+const CLAUDE_CALLBACK: &str = "https://claude.ai/api/mcp/auth_callback";
 const CALLBACK: &str = "https://chatgpt.com/connector_platform_oauth_redirect";
 fn issuer() -> Option<&'static str> {
     static ISSUER: OnceLock<Option<String>> = OnceLock::new();
@@ -58,7 +59,8 @@ fn secret() -> String {
     URL_SAFE_NO_PAD.encode(rand::random::<[u8; 32]>())
 }
 fn callback(uri: &str) -> bool {
-    uri == CALLBACK
+    uri == CLAUDE_CALLBACK
+        || uri == CALLBACK
         || uri
             .strip_prefix("https://chatgpt.com/connector/oauth/")
             .is_some_and(|id| {
@@ -218,6 +220,11 @@ async fn allow(State(s): State<Provider>, Query(a): Query<Authorize>) -> Reply {
     if q.len() >= 1024 {
         return Ok(StatusCode::TOO_MANY_REQUESTS.into_response());
     }
+    let client_name = if a.redirect_uri == CLAUDE_CALLBACK {
+        "Claude"
+    } else {
+        "ChatGPT"
+    };
     q.insert(nonce.clone(), (Instant::now(), a));
     let cookie = format!(
         "__Host-crew_consent={nonce}; Path=/; Max-Age=300; Secure; HttpOnly; SameSite=Strict"
@@ -229,7 +236,11 @@ async fn allow(State(s): State<Provider>, Query(a): Query<Authorize>) -> Reply {
             // origin for CSRF validation without exposing the query string.
             (header::REFERRER_POLICY, "strict-origin".to_owned()),
         ],
-        Html(include_str!("consent.html").replace("{{nonce}}", &nonce)),
+        Html(
+            include_str!("consent.html")
+                .replace("{{client}}", client_name)
+                .replace("{{nonce}}", &nonce),
+        ),
     )
         .into_response())
 }
@@ -458,6 +469,7 @@ mod tests {
     #[test]
     fn callbacks() {
         assert!(callback(CALLBACK));
+        assert!(callback(CLAUDE_CALLBACK));
         assert!(callback("https://chatgpt.com/connector/oauth/example-id"));
         assert!(!callback(
             "https://example.org/connector_platform_oauth_redirect"
