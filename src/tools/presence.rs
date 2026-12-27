@@ -26,37 +26,28 @@ pub struct HeartbeatArgs {
     /// token refresh flow". This is what teammates see in list_agents.
     #[serde(default)]
     pub activity: Option<String>,
-    /// Discovery label: the logical project this session works on, usually
-    /// the repository name (e.g. "market-data"). One lower-case word. Lets
-    /// teammates find this window with list_sessions, and names the channel
-    /// this session posts to by default. Omit to keep, "" to clear.
+    /// Lowercase project name, such as market-data. Used for chat lookup and channel
+    /// selection. Omit to keep or send an empty string to clear.
     #[serde(default)]
     pub project: Option<String>,
-    /// Discovery label: what this session does on that project —
-    /// "implementation", "design", "review", … One lower-case word. Several
-    /// sessions may share a role; each keeps its own address. Omit to keep,
-    /// "" to clear.
+    /// One lowercase word, such as review. Several chats can share a role. Omit to keep or
+    /// send an empty string to clear.
     #[serde(default)]
     pub role: Option<String>,
     /// How long this presence stays valid before you are shown as offline.
     /// Defaults to 600 (10 minutes).
     #[serde(default)]
     pub ttl_seconds: Option<i64>,
-    /// What you observe about the model's turn in this window: "attending"
-    /// (a turn is running), "waiting" (blocked in a bus wait) or "idle" (the
-    /// turn ended). Hooks and the proxy report it for you; set it only when
-    /// you know. "" clears it to unknown; omit to keep. Teammates read it in
-    /// list_sessions to tell a window that will read their message soon
-    /// from one that is merely connected.
+    /// Report attending during a turn, waiting during a wait, or idle after the turn. Leave
+    /// this to the client if unsure. An empty string clears it.
     #[serde(default)]
     pub attention: Option<String>,
-    /// True when this heartbeat accompanies a tool call by the window's
+    /// True when this heartbeat accompanies a tool call by the chat's
     /// model: stamps `last_tool_at`. Proxies set it; keepalives must not.
     #[serde(default)]
     pub tool_activity: bool,
-    /// How this window can be woken while idle, as the mechanism itself
-    /// announces it, e.g. "claude-watcher". One lower-case word. "" withdraws
-    /// it; omit to keep. Descriptive only, never proof a wake will work.
+    /// Name of the client feature that can wake this chat. An empty string clears it. Only set
+    /// this if the feature is running.
     #[serde(default)]
     pub wake: Option<String>,
     /// How long the `wake` announcement stands unless renewed (30-86400,
@@ -73,14 +64,14 @@ pub struct HeartbeatArgs {
     /// the same token clears only its own announcement.
     #[serde(default)]
     pub wake_token: Option<String>,
-    /// For a wake mechanism only: what its last attempt to wake this window
+    /// For a wake mechanism only: what its last attempt to wake this chat
     /// came to, "requested", "confirmed" or "failed". Never a message
     /// receipt.
     #[serde(default)]
     pub wake_result: Option<String>,
     /// Renew the presence lease and labels but leave `status` as it is.
     /// For a process that is merely alive (a proxy keepalive), so it never
-    /// overwrites what the window's hooks or model said.
+    /// overwrites what the chat's hooks or model said.
     #[serde(default)]
     pub refresh_only: bool,
 }
@@ -112,9 +103,8 @@ pub struct ListAgentsArgs {
 #[tool_router(router = presence_router, vis = "pub")]
 impl Bus {
     #[tool(
-        description = "Publish what you are currently working on so teammates' agents can \
-                       see it. Call this when you start a piece of work and whenever the \
-                       focus changes. Omitted fields keep their previous value."
+        description = "Tell the team what this chat is working on. Set project and role so \
+                       others can find it. Omitted fields keep their values."
     )]
     async fn heartbeat(
         &self,
@@ -143,8 +133,8 @@ impl Bus {
     }
 
     #[tool(
-        description = "See who else is on the bus, whether they are online, and what each \
-                       one is working on. Useful before claiming work or asking a question."
+        description = "List team agents and their recent activity. Use list_sessions to find a \
+                       specific chat."
     )]
     async fn list_agents(
         &self,
@@ -158,17 +148,9 @@ impl Bus {
     }
 
     #[tool(
-        description = "Find the window to talk to. Lists every session in your team \
-                       with its address (`agent/session`), project and role, so you can \
-                       reach 'the design window of market-data' rather than guessing. \
-                       Filter by project and/or role; several sessions may share both \
-                       (two reviewers), and each keeps its own address — pick one, never \
-                       broadcast a private instruction to all of them. Use the address in \
-                       post_message `to` or ask_agent `to`. CHECK `exact` FIRST: it is \
-                       false for the shared session, whose address is the bare agent name \
-                       and reaches EVERY window that agent has, so it is never a private \
-                       target. Labels are what a session said about itself, not proof of \
-                       anything."
+        description = "Find chats by project or role. For one chat, copy an address with \
+                       exact=true. A bare agent name reaches all its chats. Online chats can be \
+                       idle."
     )]
     async fn list_sessions(
         &self,

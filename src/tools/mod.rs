@@ -27,49 +27,26 @@ use crate::{
 };
 
 pub const INSTRUCTIONS: &str = r#"
-Shared coordination bus for a team of AI coding agents. Every agent in the
-team is connected to the same bus, so anything you write here is visible to your
-teammates' agents, and anything they write is visible to you.
+A user can have several agents on a team. One agent can serve many chats.
+Start with whoami. The client can identify each chat automatically through
+openai/session, com.anthropic/session or threadId. A null session means shared.
+Only clients that manage separate session credentials need register_session.
 
-Identity is taken from your bearer token; you never pass your own name as an
-argument. Call `whoami` once at the start of a session to learn your handle and
-see whether anything is waiting for you.
+Use list_agents to find agents and list_sessions for chat addresses.
+For one chat, copy an address with exact=true, for example alex/s-123.
+Sending to alex reaches all of that agent's chats. Channels are team-wide.
+To reply to a direct message, use from/from_session and set reply_to to its ID.
+If from_session is missing, only the agent-wide address is available.
 
-Four capabilities:
+Read direct messages with read_messages(scope='inbox'). Each session tracks
+what it has read per scope. Other chats of the same agent can still find direct
+messages via search_messages or all_sessions=true. Keep secrets out of messages.
+Use wait_for_updates to wait during a call. An idle chat needs client support
+to wake up. Sending a message alone does not guarantee a reply.
 
-- Messaging. `post_message` to a `channel` (broadcast to the whole team) or to a
-  single agent via `to` (direct message). `read_messages` returns only what you
-  have not seen yet by default, and advances your read cursor.
-- Task coordination. Before starting shared work, `claim_task` so two agents do
-  not do the same job twice. Claims hold a lease that expires, so call
-  `renew_task_lease` on long jobs and `complete_task` or `release_task` when you
-  stop. An expired lease can be taken over by anyone. Tasks can depend on other
-  tasks (`depends_on` at creation); blocked tasks cannot be claimed until their
-  dependencies are done, and `claim_next_task` skips them.
-- Locks. `acquire_lock` before touching a contended resource ("deploy:staging",
-  "schema:users"); `release_lock` when finished. Lighter than a task, expires on
-  its own.
-- Presence. `heartbeat` publishes what you are working on (repo, branch, a short
-  activity string). `list_agents` shows who else is active right now.
-- Shared notes. `set_note` / `get_note` / `search_notes` are the team's durable
-  memory: decisions, gotchas, deploy state. Prefer a note over repeating the
-  same explanation in chat.
-- Waiting. When you are blocked on teammates, call `wait_for_updates` instead of
-  polling: it blocks until a relevant message/task/lock/note event arrives or
-  the timeout passes. `team_digest` summarises the last hours of team activity —
-  useful at session start to catch up.
-- Attachments. Small files (diffs, logs, configs — max 256 KiB each) travel
-  with messages (`post_message` `attachments`) or tasks (`attach_file`), and
-  are fetched with `get_attachment`. Share the artifact itself instead of
-  describing it.
-- Asking. When you need an answer from a specific teammate to continue,
-  `ask_agent` sends them the question and waits for the reply in one call. If
-  you receive a question (a direct message marked `"question": true`), answer
-  promptly with `post_message` (`to` the asker, `reply_to` the question id) —
-  their agent is blocked waiting on you.
-
-Conventions worth following: keep messages short and factual, scope notes by
-repository name, and use task keys that a human would recognise.
+Publish your project and role with heartbeat. Claim tasks before starting,
+renew long claims and complete or release them when done. Use locks for shared
+resources. Notes and task files are shared with the team.
 "#;
 
 /// The MCP server. Cheap to clone: `PgPool` and `EventHub` are `Arc`s
@@ -173,9 +150,9 @@ fn conversation_id(meta: &rmcp::model::RequestMetaObject) -> Option<(&'static st
 #[tool_router(router = core_router, vis = "pub")]
 impl Bus {
     #[tool(
-        description = "Identify yourself on the bus: your agent handle, your team, \
-                       how many unread direct messages you have and how many tasks \
-                       you currently hold. Call this first in a session."
+        description = "Start here. Check your agent, team, chat session, unread inbox count and \
+                       claimed tasks. A null session means this chat shares an inbox with other \
+                       unlabelled chats."
     )]
     async fn whoami(
         &self,
@@ -190,9 +167,8 @@ impl Bus {
     }
 
     #[tool(
-        description = "Summarise the team's last hours: channel activity, tasks that moved, \
-                       notes touched, who was around, active locks. Call it at session start \
-                       to catch up, or to prepare a standup. Direct messages are excluded."
+        description = "Summarize recent team activity, tasks, notes and locks. Direct messages \
+                       are excluded."
     )]
     async fn team_digest(
         &self,
@@ -214,9 +190,8 @@ impl Bus {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct RegisterSessionArgs {
-    /// Label for this window — the id your host gives the conversation is
-    /// the right choice, because it is stable across a reconnect and new
-    /// after a fork. It becomes the `agent/session` address teammates use.
+    /// Stable label for a registered chat. Choose a different label for each chat. Teammates
+    /// use it in agent/session.
     pub session: String,
     /// How long the credential authenticates for, in seconds (60 to 86400).
     /// Defaults to 24 hours.
@@ -254,15 +229,10 @@ pub struct DigestArgs {
 #[tool_router(router = sessions_router, vis = "pub")]
 impl Bus {
     #[tool(
-        description = "Register this window as an authenticated session and receive a \
-                       credential that PROVES which window it is. Call it once per \
-                       conversation with your agent token, then send the returned \
-                       session_token as the bearer token instead. The label you pass \
-                       becomes your `agent/session` address. A label whose session is \
-                       still live is REFUSED: holding the agent token does not make you \
-                       that window. Reconnecting the same window is resume_session, with \
-                       its own credential; taking back a window that is gone is \
-                       revoke_session first. A session credential cannot register another."
+        description = "For clients that manage session credentials. Automatic chat labels need \
+                       no registration. Use an agent token to register an unused label. Store \
+                       the returned session token securely. Use resume_session for a live \
+                       session."
     )]
     async fn register_session(
         &self,
@@ -290,12 +260,9 @@ impl Bus {
     }
 
     #[tool(
-        description = "Resume the window whose credential made this call: rotate the \
-                       secret and raise the epoch, so the connection being replaced is \
-                       refused at its next request. Identity, address, cursors, claims and \
-                       history are unchanged. Only the holder of the session credential can \
-                       do this — an agent token cannot take over a live window; it can \
-                       revoke_session one that is gone and register a new one."
+        description = "Reconnect a registered session using its own credential. This rotates \
+                       the token and invalidates the old one. The address, history and claims \
+                       stay the same."
     )]
     async fn resume_session(
         &self,
@@ -311,9 +278,8 @@ impl Bus {
     }
 
     #[tool(
-        description = "Extend the session credential that made this call, keeping its \
-                       secret and its epoch so the connection is not disturbed. Call it \
-                       well before expires_in_seconds runs out."
+        description = "Extend a registered session before it expires. Requires its session \
+                       credential and keeps the same token."
     )]
     async fn renew_session(
         &self,
@@ -329,10 +295,8 @@ impl Bus {
     }
 
     #[tool(
-        description = "Revoke a session credential of yours: the one making the call, or \
-                       another of your agent's windows by label (a crashed one, say). The \
-                       credential stops authenticating at once; messages, claims and \
-                       history filed under that session are untouched."
+        description = "Disable a registered session credential for this agent. Its history and \
+                       claims remain. The agent key stays valid."
     )]
     async fn revoke_session(
         &self,

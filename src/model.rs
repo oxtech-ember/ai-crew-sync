@@ -34,7 +34,7 @@ pub struct RequestDiagnostics {
 
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct WhoAmI {
-    /// Field names only, present when enabled for this caller.
+    /// Optional header and metadata names. Values are hidden.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub diagnostics: Option<RequestDiagnostics>,
     /// Your agent handle. Other agents address you by this name.
@@ -42,37 +42,33 @@ pub struct WhoAmI {
     pub agent_id: String,
     pub team: String,
     pub team_id: String,
-    /// Working context for presence, claims and locks. Null means shared.
+    /// Chat label used for messages, presence, claims and locks. Null means shared.
     pub session: Option<String>,
-    /// Origin of the label on this call. Metadata labels are not credentials.
+    /// How this call identified the chat, such as openai/session, com.anthropic/session,
+    /// threadId, X-Crew-Session, credential or shared.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session_source: Option<&'static str>,
-    /// Whether this tool call carried the threadId metadata field.
+    /// True if the client sent threadId. Other fields can still identify a chat when false.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thread_id_present: Option<bool>,
-    /// Discovery labels this session last published with `heartbeat`
-    /// (`project`, `role`). Absent until set, so a client that never labels
-    /// its windows sees exactly the response it saw before.
+    /// Project this chat last shared with heartbeat.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub project: Option<String>,
+    /// Role this chat last shared with heartbeat.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub role: Option<String>,
-    /// Set when this connection authenticated with a session credential:
-    /// the session label above is then *proven*, not merely asserted in a
-    /// header. `null` means a plain agent token with a header label, which
-    /// is still how every existing client connects.
+    /// Present only for a registered session using its own credential. Automatic chat labels
+    /// work without it.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub session_identity: Option<SessionIdentity>,
-    /// Channel this session posts to when `post_message` is called with
-    /// neither `channel` nor `to` — the one named after your session, if the
-    /// team has one. `null` means there is none, so you must always say where
-    /// a message goes.
+    /// Used when both to and channel are omitted. A channel matching the project takes
+    /// priority over one matching the session. If null, specify a destination.
     pub default_channel: Option<String>,
-    /// Number of unread direct messages waiting for you.
+    /// Unread messages for this chat and for the whole agent in the inbox scope.
     pub unread_direct_messages: i64,
-    /// Highest unread ID in the same window and snapshot, or zero when empty.
+    /// Newest unread inbox ID for this chat, or zero if empty.
     pub newest_unread_direct_id: i64,
-    /// Tasks currently claimed by you and not yet completed.
+    /// Open tasks claimed by this chat.
     pub open_claimed_tasks: i64,
 }
 
@@ -82,17 +78,8 @@ pub struct WhoAmI {
 pub struct AgentInfo {
     pub name: String,
     pub display_name: Option<String>,
-    /// Which working context the fields below describe — usually a repository
-    /// name. Absent for the shared session, used by clients that send no
-    /// `X-Crew-Session` header, so a roster of teammates who use no sessions
-    /// serialises exactly as it did before sessions existed.
-    ///
-    /// Which row the summary describes, in order: a **live** session before a
-    /// dead one, a **named** session before the shared one, then the most
-    /// recently updated. Live comes first deliberately — a named session that
-    /// died days ago should not outrank a shared row that is active now — so
-    /// the shared row can win while every named session is offline. Read
-    /// `sessions` when you need all of them; this is one of several.
+    /// Chat shown in this summary. Live chats come first, then named chats, then recent
+    /// activity. See sessions for the full list.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub session: Option<String>,
     /// One of `active`, `idle`, `offline`. `offline` means the presence lease
@@ -112,7 +99,7 @@ pub struct AgentInfo {
     /// True when *any* of this agent's sessions has a live presence lease.
     pub online: bool,
     /// Whether the lead session's model is attending, as last observed.
-    /// Separate from `online`: a connected window can be idle.
+    /// Separate from `online`: a connected chat can be idle.
     pub attention: SessionAttention,
     /// Every working context this agent has open, most recently active first.
     /// Absent when there is only one — the fields above already describe it.
@@ -134,10 +121,10 @@ pub struct SessionCredential {
     pub session_id: String,
     /// The label this credential authenticates as.
     pub session: String,
-    /// What a teammate puts in `to` to reach exactly this window.
+    /// What a teammate puts in `to` to reach exactly this chat.
     pub address: String,
     /// Connection epoch. Send it as `X-Crew-Epoch` to be fenced off cleanly
-    /// if another process resumes this window after you.
+    /// if another process resumes this chat after you.
     pub epoch: i64,
     pub expires_at: String,
     pub expires_in_seconds: i64,
@@ -183,22 +170,22 @@ pub struct SessionAttention {
     /// `attending` (a model turn is running), `waiting` (the turn is blocked
     /// in a bus wait), `idle` (the turn ended; nothing reads the bus until
     /// something starts a new one) or `unknown` (never observed, or the
-    /// observation is too old or the window is offline). None of these
+    /// observation is too old or the chat is offline). None of these
     /// promises an answer.
     pub state: String,
     /// When `state` was observed. Absent when unknown for lack of any
     /// observation.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub observed_at: Option<String>,
-    /// The window's last tool call, as its proxy saw it. Keepalives never
+    /// The chat's last tool call, as its proxy saw it. Keepalives never
     /// move it.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub last_tool_at: Option<String>,
-    /// The last read of this window's inbox. A read is not a reply, an
+    /// The last read of this chat's inbox. A read is not a reply, an
     /// acknowledgement or a resolution.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub last_inbox_read_at: Option<String>,
-    /// How this window can be woken while idle, as the mechanism announced
+    /// How this chat can be woken while idle, as the mechanism announced
     /// it (`claude-watcher`, `codex-adapter`, `agy-stream`), or `unknown`. Descriptive
     /// only: it is not proof that a wake will succeed.
     pub wake: String,
@@ -223,15 +210,9 @@ pub struct SessionEntry {
     /// Absent for the shared session.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub session: Option<String>,
-    /// What to put in `to` (or `ask_agent`'s `to`) to reach this session.
-    /// `agent/session` for a named one; the bare `agent` for the shared
-    /// session — and see `exact` before treating that as private.
+    /// Use this address in to. Check exact before sending to a single chat.
     pub address: String,
-    /// True when `address` reaches **this window and no other**. False for
-    /// the shared session, whose address is the bare agent name: that is a
-    /// broadcast to every window of that agent, named ones included, so it
-    /// is the wrong place to send a private instruction. There is no address
-    /// that reaches the shared session alone.
+    /// True for a single chat. False means the address reaches every chat of the agent.
     pub exact: bool,
     pub project: Option<String>,
     pub role: Option<String>,
@@ -281,21 +262,17 @@ pub struct ChannelList {
 pub struct MessageInfo {
     pub id: i64,
     pub from: String,
-    /// Which of the sender's working contexts wrote this; `null` is their
-    /// shared session. Reply to `from/from_session` to reach the window that
-    /// is waiting, rather than whichever one notices first.
+    /// Sender chat label. For a direct reply use from/from_session when set. Null means
+    /// shared.
     pub from_session: Option<String>,
-    /// True when this was posted as an announcement: something the sender
-    /// judged worth interrupting the whole team for, so it reaches every
-    /// session regardless of which channel they are focused on.
+    /// True when a channel message alerts listeners across all channels.
     pub announce: bool,
     /// Channel name for channel messages; `null` for direct messages.
     pub channel: Option<String>,
     /// Recipient handle for direct messages; `null` for channel messages.
     pub to: Option<String>,
-    /// Set when this direct message was addressed to one working context of
-    /// the recipient rather than to the person. `null` means every session of
-    /// theirs sees it.
+    /// Target chat label. A direct message with null here goes to all chats of the recipient
+    /// agent.
     pub to_session: Option<String>,
     pub body: String,
     pub reply_to: Option<i64>,
@@ -330,7 +307,7 @@ pub struct AttachmentContent {
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct PostMessageResult {
     pub message: MessageInfo,
-    /// Handles that can now see this message.
+    /// Addresses selected for delivery. This does not confirm that anyone read the message.
     pub delivered_to: Vec<String>,
 }
 
@@ -552,19 +529,18 @@ pub struct AskResult {
 /// never a promise: none of it means an answer will come.
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct RecipientState {
-    /// `exact` when `to` named one window (`agent/session`), `agent` when it
-    /// named the person: then it reaches every window of theirs, and any of
-    /// them may answer, or none.
+    /// Exact chat addresses use exact. An agent name uses agent and any of its chats can
+    /// answer.
     pub routing: String,
-    /// The windows the address reaches that have presence, live first.
+    /// The chats the address reaches that have presence, live first.
     /// Empty when none has ever connected.
     pub windows: Vec<RecipientWindow>,
 }
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct RecipientWindow {
-    /// This window's address: `agent/session` reaches exactly it; a bare
-    /// `agent` is the shared window, and that address reaches every window
+    /// This chat's address: `agent/session` reaches exactly it; a bare
+    /// `agent` is the shared chat, and that address reaches every chat
     /// of theirs.
     pub address: String,
     pub online: bool,

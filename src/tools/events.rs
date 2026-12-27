@@ -324,11 +324,9 @@ fn push_overflow(events: &mut Vec<WaitEvent>, replay: &Replay) {
 #[tool_router(router = events_router, vis = "pub")]
 impl Bus {
     #[tool(
-        description = "Block until something happens on the bus that concerns you (a message \
-                       arrives, a task changes state, a lock is released, a note is updated) or \
-                       the timeout elapses. Use this instead of polling read_messages in a loop: \
-                       call it when you are waiting on teammates and idle. Returns immediately \
-                       if you already have unread messages."
+        description = "Wait once for matching events or a timeout. For direct messages use \
+                       scope=inbox and kinds=[\"message\"], then call read_messages with \
+                       scope=inbox. Waiting ends when this call returns."
     )]
     async fn wait_for_updates(
         &self,

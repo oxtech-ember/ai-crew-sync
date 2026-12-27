@@ -38,10 +38,8 @@ pub struct GetAttachmentArgs {
 #[tool_router(router = attachments_router, vis = "pub")]
 impl Bus {
     #[tool(
-        description = "Attach a small file (diff, log, config — max 256 KiB) to a task or to \
-                       a message you sent. Teammates see it listed on the task/message and \
-                       download it with get_attachment. To share a file with a new message, \
-                       pass `attachments` to post_message instead."
+        description = "Add a file up to 256 KiB to a task or a message you sent. Use \
+                       post_message to send a new message with files."
     )]
     async fn attach_file(
         &self,
@@ -66,9 +64,8 @@ impl Bus {
     }
 
     #[tool(
-        description = "Download an attachment by id (returns metadata plus base64 content). \
-                       Attachments on direct messages are only visible to the DM's two \
-                       parties; everything else is team-visible."
+        description = "Download a file by ID as base64. Team files are shared. Direct message \
+                       files are available to the sender and recipient agents."
     )]
     async fn get_attachment(
         &self,

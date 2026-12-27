@@ -34,11 +34,8 @@ pub struct LockNameArgs {
 #[tool_router(router = locks_router, vis = "pub")]
 impl Bus {
     #[tool(
-        description = "Take an advisory lock on a shared resource (a deploy target, a schema, \
-                       a file) before touching it. Returns acquired=false with the holder's name \
-                       if someone else has it — in that case wait_for_updates will wake you when \
-                       it frees. Locks expire on their own, so a crashed agent cannot jam the \
-                       team. Re-acquiring your own lock extends it."
+        description = "Reserve a shared resource for this chat. If acquired is false, check the \
+                       holder and wait. Locks expire. Request the same lock again to extend it."
     )]
     async fn acquire_lock(
         &self,
@@ -52,10 +49,7 @@ impl Bus {
         ))
     }
 
-    #[tool(
-        description = "Release a lock you hold, waking anyone waiting on it. Releasing a lock \
-                       you do not hold is an error."
-    )]
+    #[tool(description = "Release a lock held by this chat. Only its holder can release it.")]
     async fn release_lock(
         &self,
         ctx: RequestContext<rmcp::RoleServer>,
@@ -67,7 +61,7 @@ impl Bus {
         ))
     }
 
-    #[tool(description = "List the team's currently held locks: who holds what, why, until when.")]
+    #[tool(description = "Show active team locks, their holders, reasons and expiry times.")]
     async fn list_locks(
         &self,
         ctx: RequestContext<rmcp::RoleServer>,

@@ -41,14 +41,35 @@ def call(path, status, *, obj=None, form=None, headers=None):
         con.close()
 
 
-def initialize(token):
-    h, result = call("/mcp", 200, obj={
-        "jsonrpc": "2.0", "method": "initialize", "id": 1,
-        "params": {"protocolVersion": "2025-06-18", "capabilities": {},
-                   "clientInfo": {"name": "oauth-smoke", "version": "1"}}
+def mcp_result(token, method, params):
+    _, raw = call("/mcp", 200, obj={
+        "jsonrpc": "2.0", "method": method, "id": 1, "params": params
     }, headers={"Accept": "application/json, text/event-stream",
                 "Authorization": "Bearer " + token})
-    assert b'"serverInfo"' in result
+    if raw.lstrip().startswith(b"{"):
+        return json.loads(raw)["result"]
+    return next(json.loads(line[5:])["result"] for line in raw.splitlines()
+                if line.startswith(b"data:") and b'"result"' in line)
+
+
+def initialize(token):
+    info = mcp_result(token, "initialize", {
+        "protocolVersion": "2025-06-18", "capabilities": {},
+        "clientInfo": {"name": client_name, "version": "1"}
+    })
+    assert "serverInfo" in info and "from/from_session" in info["instructions"]
+
+
+def check_tool_help(token):
+    tools = {t["name"]: t for t in mcp_result(token, "tools/list", {})["tools"]}
+    assert len(tools) >= 34 and all(t["description"].strip() for t in tools.values())
+    assert "agent/session" in tools["post_message"]["description"]
+    assert "all its chats" in tools["search_messages"]["description"]
+    assert "other chats" in tools["read_messages"]["inputSchema"]["properties"]["all_sessions"]["description"]
+    fields = tools["whoami"]["outputSchema"]["properties"]
+    for name in ("session", "session_source", "thread_id_present", "diagnostics"):
+        assert fields[name]["description"], name
+    print(client_name, len(tools), "tools, chat routing and session fields OK")
 
 
 def whoami(token, metadata, label=None, extra_headers=None):
@@ -161,6 +182,7 @@ data = dict(auth, grant_type="authorization_code", resource=resource,
             redirect_uri=callback, code=params["code"][0], code_verifier=verifier)
 grant = json.loads(call("/oauth/token", 200, form=data, headers=extra)[1])
 initialize(grant["access_token"])
+check_tool_help(grant["access_token"])
 check_diagnostics(grant["access_token"])
 chat = chat_sessions(grant["access_token"])
 renewed = json.loads(call("/oauth/token", 200, form=dict(auth, grant_type="refresh_token",

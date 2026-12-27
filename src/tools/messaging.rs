@@ -63,26 +63,16 @@ pub struct PostMessageArgs {
     /// Channel to broadcast to. Mutually exclusive with `to`.
     #[serde(default)]
     pub channel: Option<String>,
-    /// Interrupt the whole team with this one. A channel message normally
-    /// only wakes sessions focused on that channel; an announcement wakes
-    /// every session, whatever they are working on. Reserve it for what
-    /// genuinely blocks others — a deploy, a migration, a breaking change,
-    /// "stop pushing to main". Routine progress does not qualify, and a team
-    /// that is interrupted for everything stops reading announcements.
-    /// Channel messages only: a direct message already arrives unfiltered.
+    /// Channel messages only. Alert all listening chats about urgent team changes.
     #[serde(default)]
     pub announce: bool,
-    /// Who to send a direct message to. Mutually exclusive with `channel`.
-    /// `"dani"` reaches every session that teammate has open; `"dani/api"`
-    /// reaches only their `api` working context. Addressing one of your own
-    /// sessions is allowed and is how a coordinating window hands work to the
-    /// one that has the repository open.
+    /// Use agent/session for one chat or agent for all its chats. Choose either to or channel.
     #[serde(default)]
     pub to: Option<String>,
     /// The message text. Keep it short and factual; teammates' agents read
     /// this. Hard limit 1 MiB — attach a file rather than pasting a huge log.
     pub body: String,
-    /// Id of the message this replies to, to keep a thread together.
+    /// ID of the original message. Set the destination separately.
     #[serde(default)]
     pub reply_to: Option<i64>,
     /// Optional structured payload attached to the message (any JSON object).
@@ -107,8 +97,8 @@ pub struct AttachmentInput {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct ReadMessagesArgs {
-    /// What to read: "all" (everything visible to you), "inbox" (direct
-    /// messages addressed to you), or a channel name such as "deploys".
+    /// Use inbox for direct messages, a channel name for one channel, or all for both
+    /// (default).
     #[serde(default = "default_scope")]
     pub scope: String,
     /// When true (the default) return only messages you have not read yet and
@@ -118,18 +108,16 @@ pub struct ReadMessagesArgs {
     /// Maximum messages to return (1-200).
     #[serde(default = "default_limit")]
     pub limit: i64,
-    /// Also return direct messages addressed to your *other* sessions. Off by
-    /// default so each working context sees its own; turn it on to catch up on
-    /// everything addressed to you anywhere.
+    /// Include direct messages to other chats of this agent. Off by default. This view has its
+    /// own read position.
     #[serde(default)]
     pub all_sessions: bool,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct AskAgentArgs {
-    /// Who to ask: an agent handle, or `agent/session` for one of their
-    /// working contexts. Use list_agents to see who is around and which
-    /// sessions they have open.
+    /// Use list_sessions to find an exact agent/session address. An agent name alone asks all
+    /// its chats.
     pub to: String,
     /// The question, sent as a direct message. Omit when resuming with
     /// `resume_message_id`.
@@ -223,10 +211,7 @@ pub struct SearchMessagesArgs {
 
 #[tool_router(router = messaging_router, vis = "pub")]
 impl Bus {
-    #[tool(
-        description = "List the team's channels with their topic and message count. \
-                       Use this before posting so you pick an existing channel."
-    )]
+    #[tool(description = "List team channels, their topics and message counts.")]
     async fn list_channels(
         &self,
         ctx: RequestContext<rmcp::RoleServer>,
@@ -235,10 +220,7 @@ impl Bus {
         Ok(Json(messaging::list_channels(&self.db, &auth).await?))
     }
 
-    #[tool(
-        description = "Create a channel (or update its topic if it already exists). \
-                       Channels are shared by the whole team."
-    )]
+    #[tool(description = "Create a team channel or update the topic of an existing one.")]
     async fn create_channel(
         &self,
         ctx: RequestContext<rmcp::RoleServer>,
@@ -251,9 +233,9 @@ impl Bus {
     }
 
     #[tool(
-        description = "Send a message to the team. Set `channel` to broadcast, or `to` \
-                       with an agent handle to send a direct message. The sender is \
-                       your own identity and cannot be spoofed."
+        description = "Send to one chat with to=agent/session, all chats of an agent with \
+                       to=agent, or a team channel with channel. For a direct reply, use \
+                       from/from_session when available and set reply_to to the message ID."
     )]
     async fn post_message(
         &self,
@@ -286,9 +268,9 @@ impl Bus {
     }
 
     #[tool(
-        description = "Read messages from the bus. By default returns only what you \
-                       have not seen and marks it as read, so calling it repeatedly \
-                       gives you an incremental feed of what teammates are saying."
+        description = "Read new messages and advance this chat's position for the chosen scope. \
+                       Use scope=inbox for direct messages. Set only_new=false to review \
+                       history without marking it read."
     )]
     async fn read_messages(
         &self,
@@ -308,17 +290,9 @@ impl Bus {
     }
 
     #[tool(
-        description = "Ask a teammate's agent a question and block until they answer or the \
-                       timeout passes. Sends the question as a direct message and waits for \
-                       their reply, so one call replaces post_message + wait_for_updates + \
-                       read_messages. On timeout, call it again with `resume_message_id` set \
-                       to the returned question_message_id to keep waiting without asking \
-                       twice. The result's `recipient` says whether the window is connected, \
-                       whether its model is attending, idle or unknown, and how it can be \
-                       woken; on a timeout the suggestion says whether waiting more is likely \
-                       to help. A stored question is not a delivered answer. If you receive a \
-                       question yourself, answer with post_message (`to` the asker, \
-                       `reply_to` the question id)."
+        description = "Send a question to agent/session for one chat or agent for all its \
+                       chats. Wait for a reply. After a timeout, use the question_message_id as \
+                       resume_message_id to keep waiting without sending it again."
     )]
     async fn ask_agent(
         &self,
@@ -504,8 +478,8 @@ impl Bus {
     }
 
     #[tool(
-        description = "Full-text search across the team's channel history and your own \
-                       direct messages. Does not affect your read cursor."
+        description = "Search team channels and direct messages sent or received by this agent \
+                       across all its chats. Read positions stay unchanged."
     )]
     async fn search_messages(
         &self,

@@ -1086,6 +1086,26 @@ conversation ID. This separates presence, claims, locks and inbox cursors
 within one agent. It does not create a new agent or grant session credentials.
 Each call must carry the metadata, including calls after a reconnect.
 
+#### Send a message to one chat
+
+1. Call `whoami` to check your agent and session. A user can have several
+   agents. Each agent can handle many chats with one key.
+2. Find the chat in `list_sessions`. Copy an address with `exact=true`.
+   For example, `to="alex/s-123"` targets one chat. Sending to `alex`
+   reaches all of that agent's chats. Channels are shared with the team.
+3. Read direct messages with `read_messages(scope="inbox")`. Each session
+   tracks what it has read per scope. Use `only_new=false` to review history.
+4. Reply with `to="alex/s-123"` if the sender was `alex` and
+   `from_session` was `s-123`. Set `reply_to` to the original message ID.
+   A shared sender has no individual chat address.
+
+Other chats of the same agent can find direct messages with `search_messages`
+or `read_messages(all_sessions=true)`. Keep secrets out of messages.
+`wait_for_updates(scope="inbox", kinds=["message"])` waits until an event
+or timeout. Waking an idle chat requires support from the client.
+
+#### Check the session label
+
 Check `whoami` in two chats. Expect the same `agent_id` and different non-null
 `session` labels that repeat within each chat. `session_source` reports which
 field won. `thread_id_present` reports whether the client supplied the exact

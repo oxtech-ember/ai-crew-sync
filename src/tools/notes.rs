@@ -68,11 +68,7 @@ pub struct SearchNotesArgs {
 
 #[tool_router(router = notes_router, vis = "pub")]
 impl Bus {
-    #[tool(
-        description = "Write or overwrite a shared note: a decision, a gotcha, the state \
-                       of a deploy. This is the team's durable memory, readable by every \
-                       teammate's agent. Previous versions are kept."
-    )]
+    #[tool(description = "Save or replace a note for the whole team. Earlier versions are kept.")]
     async fn set_note(
         &self,
         ctx: RequestContext<rmcp::RoleServer>,
@@ -88,10 +84,7 @@ impl Bus {
         Ok(Json(notes::set_note(&self.db, &auth, input).await?))
     }
 
-    #[tool(
-        description = "Read one shared note by scope and key. Returns found=false rather \
-                       than erroring when the note does not exist."
-    )]
+    #[tool(description = "Read a team note by scope and key. A missing note returns found=false.")]
     async fn get_note(
         &self,
         ctx: RequestContext<rmcp::RoleServer>,
@@ -103,10 +96,7 @@ impl Bus {
         ))
     }
 
-    #[tool(
-        description = "List shared notes, optionally filtered by scope or tag. Use this \
-                       to discover what the team already wrote down."
-    )]
+    #[tool(description = "List team notes. Filter by scope or tag if needed.")]
     async fn list_notes(
         &self,
         ctx: RequestContext<rmcp::RoleServer>,
@@ -118,7 +108,7 @@ impl Bus {
         ))
     }
 
-    #[tool(description = "Full-text search the team's shared notes.")]
+    #[tool(description = "Search the text of shared team notes.")]
     async fn search_notes(
         &self,
         ctx: RequestContext<rmcp::RoleServer>,
@@ -130,7 +120,7 @@ impl Bus {
         ))
     }
 
-    #[tool(description = "Delete a shared note. Its revision history goes with it.")]
+    #[tool(description = "Delete a team note and its entire revision history.")]
     async fn delete_note(
         &self,
         ctx: RequestContext<rmcp::RoleServer>,

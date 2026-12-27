@@ -94,9 +94,8 @@ pub struct CompleteTaskArgs {
 #[tool_router(router = tasks_router, vis = "pub")]
 impl Bus {
     #[tool(
-        description = "Register a unit of shared work so the team can coordinate on it. \
-                       Creating a task does not claim it. Use depends_on to chain work \
-                       into a pipeline."
+        description = "Add a task for the team. Use depends_on for prerequisites. Claim it \
+                       separately before starting work."
     )]
     async fn create_task(
         &self,
@@ -115,10 +114,8 @@ impl Bus {
     }
 
     #[tool(
-        description = "List the team's tasks with who holds each one. Check this before \
-                       starting work so you do not duplicate a teammate's effort. Results come \
-                       in pages: when has_more is true, call again with cursor = next_cursor \
-                       and the same filters to see the rest."
+        description = "List team tasks and who claimed them. If has_more is true, pass \
+                       next_cursor as cursor with the same filters."
     )]
     async fn list_tasks(
         &self,
@@ -142,7 +139,7 @@ impl Bus {
         ))
     }
 
-    #[tool(description = "Get one task with its full history of claims and completions.")]
+    #[tool(description = "Show a task and its history, including claims and results.")]
     async fn get_task(
         &self,
         ctx: RequestContext<rmcp::RoleServer>,
@@ -153,9 +150,8 @@ impl Bus {
     }
 
     #[tool(
-        description = "Take exclusive ownership of a task before working on it. Fails \
-                       cleanly (claimed=false) if a teammate holds an unexpired claim. \
-                       Re-claiming a task you already hold extends your lease."
+        description = "Reserve a task for this chat. Check claimed before starting. Claiming it \
+                       again extends your lease."
     )]
     async fn claim_task(
         &self,
@@ -169,8 +165,8 @@ impl Bus {
     }
 
     #[tool(
-        description = "Claim the oldest available task without naming it. Safe to call \
-                       concurrently from several agents: each gets a different task."
+        description = "Reserve the oldest available task for this chat. Concurrent callers get \
+                       different tasks."
     )]
     async fn claim_next_task(
         &self,
@@ -184,8 +180,8 @@ impl Bus {
     }
 
     #[tool(
-        description = "Extend the lease on a task you hold. Call this periodically \
-                       during long work so the claim does not lapse and get stolen."
+        description = "Extend this chat's claim before it expires so another chat cannot take \
+                       the task."
     )]
     async fn renew_task_lease(
         &self,
@@ -199,8 +195,8 @@ impl Bus {
     }
 
     #[tool(
-        description = "Give up a task you claimed without finishing it, returning it to \
-                       the open pool for someone else."
+        description = "Return this chat's unfinished task to the team so someone else can claim \
+                       it."
     )]
     async fn release_task(
         &self,
@@ -211,10 +207,7 @@ impl Bus {
         Ok(Json(tasks::release_task(&self.db, &auth, &args.key).await?))
     }
 
-    #[tool(
-        description = "Mark a task as done and record what was done. Write the result as \
-                       if a teammate's agent will read it with no other context."
-    )]
+    #[tool(description = "Mark a task done and record the result for the team.")]
     async fn complete_task(
         &self,
         ctx: RequestContext<rmcp::RoleServer>,
