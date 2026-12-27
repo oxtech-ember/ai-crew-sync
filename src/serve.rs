@@ -504,6 +504,7 @@ pub fn build_router(pool: PgPool, opts: &ServeOptions, ct: CancellationToken) ->
             )
         })
         .merge(crate::oauth::routes(pool.clone()))
+        .merge(crate::panel::router(pool.clone()))
         .merge(health_routes)
         .merge(dashboard_routes)
         .merge(mcp_routes)

@@ -189,6 +189,7 @@ startup (`BUS_AUTO_MIGRATE`, on by default) and exposes:
   can skip the exchange and send `Authorization: Bearer acs_...` directly.
   Tokens are never accepted in the query string — a URL ends up in history,
   referrers and proxy logs.
+- `/admin` — optional [team administration panel](docs/team-users.md) for users, agents and keys.
 - `/admin/*` — the administration API, for administrative `acsa_`
   credentials only; the `ai-crew-sync admin` commands talk to it (see
   [Remote administration](#remote-administration)).
@@ -1894,8 +1895,7 @@ ai-crew-sync admin credential revoke --id <uuid>
 
 `grant` needs exactly one of `--team` or `--global`. `admin agent add`
 creates the agent (or re-enables a disabled one) and mints no token — `token
-issue` does that. There is no remote `agent disable`; that one runs next to
-Postgres.
+issue` does that. The CLI runs `agent disable` next to Postgres. The optional web panel can also disable an agent.
 
 `login` never takes the secret as an argument: it prompts with echo off, or
 reads it from stdin with `--token-stdin` for scripts. It calls the bus first

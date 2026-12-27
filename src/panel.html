@@ -1,0 +1,861 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>Пользователи · Crew Sync</title>
+    <style nonce="{{nonce}}">
+      :root {
+        font:
+          15px/1.5 -apple-system,
+          BlinkMacSystemFont,
+          "Segoe UI",
+          sans-serif;
+        color: #19273b;
+        background: #f4f6f9;
+        --border: #e1e7ee;
+        --accent: #086b5f;
+        --dim: #58687e;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body,
+      h1,
+      h2,
+      h3,
+      p {
+        margin: 0;
+      }
+      button,
+      input,
+      select {
+        font: inherit;
+        color: inherit;
+      }
+      button {
+        border: 1px solid #d3dce7;
+        background: white;
+        border-radius: 9px;
+        padding: 9px 14px;
+        font-size: 14px;
+        font-weight: 600;
+        cursor: pointer;
+      }
+      button:hover {
+        background: #eef4f7;
+      }
+      button:disabled {
+        opacity: 0.55;
+        cursor: wait;
+      }
+      button:focus-visible,
+      input:focus,
+      select:focus {
+        outline: 3px solid #76d7c4;
+        outline-offset: 2px;
+      }
+      .primary {
+        background: var(--accent);
+        border-color: var(--accent);
+        color: white;
+      }
+      .primary:hover {
+        background: #05574e;
+      }
+      .danger {
+        color: #ae332d;
+      }
+      .danger.primary {
+        color: white;
+        background: #a22b28;
+        border-color: #a22b28;
+      }
+      .link {
+        border: 0;
+        background: none;
+        padding: 6px 8px;
+        font-size: 13px;
+      }
+      [hidden] {
+        display: none !important;
+      }
+      nav {
+        background: #16263d;
+        color: white;
+      }
+      .wrap {
+        width: min(1120px, 92%);
+        margin: auto;
+      }
+      .row,
+      nav .wrap,
+      .actions,
+      header,
+      .person,
+      .key {
+        display: flex;
+        align-items: center;
+        gap: 12px;
+      }
+      header,
+      .between,
+      nav .wrap,
+      .key {
+        justify-content: space-between;
+      }
+      nav .wrap {
+        min-height: 68px;
+        padding: 10px 0;
+        flex-wrap: wrap;
+      }
+      .brand {
+        font-size: 19px;
+        font-weight: 750;
+        letter-spacing: -0.5px;
+      }
+      .brand svg {
+        color: #64dbc0;
+      }
+      nav small {
+        color: #c3d1df;
+        font-size: 13px;
+        font-weight: 400;
+        letter-spacing: 0;
+        border-left: 1px solid #45556b;
+        padding-left: 15px;
+      }
+      nav button {
+        background: transparent;
+        border-color: #526179;
+      }
+      nav button:hover {
+        background: #34435c;
+      }
+      main {
+        padding: 40px 0 70px;
+      }
+      h1,
+      h2,
+      h3 {
+        line-height: 1.25;
+        overflow-wrap: anywhere;
+      }
+      h1 {
+        font-size: 30px;
+        letter-spacing: -0.9px;
+      }
+      h2 {
+        font-size: 21px;
+        letter-spacing: -0.4px;
+      }
+      h3 {
+        font-size: 16px;
+      }
+      .muted,
+      small {
+        color: var(--dim);
+      }
+      small {
+        font-size: 13px;
+      }
+      p {
+        margin-top: 6px;
+      }
+      code,
+      .mono {
+        font:
+          13px/1.5 ui-monospace,
+          monospace;
+        overflow-wrap: anywhere;
+      }
+      .card,
+      dialog {
+        border: 1px solid var(--border);
+        border-radius: 16px;
+        background: white;
+        box-shadow: 0 3px 9px #152a4905;
+      }
+      #login {
+        max-width: 435px;
+        margin: 8vh auto;
+        padding: 32px;
+      }
+      .eyebrow {
+        font-size: 11px;
+        color: var(--accent);
+        text-transform: uppercase;
+        letter-spacing: 1.4px;
+        font-weight: 750;
+        margin: 0 0 12px;
+      }
+      #fields {
+        display: grid;
+        gap: 14px;
+        min-width: 0;
+      }
+      form {
+        display: grid;
+        gap: 18px;
+      }
+      label {
+        font-size: 14px;
+        font-weight: 600;
+        display: grid;
+        gap: 6px;
+      }
+      input,
+      select {
+        background: white;
+        min-width: 0;
+        width: 100%;
+        padding: 10px 12px;
+        border: 1px solid #ccd6e1;
+        border-radius: 9px;
+        font-size: 15px;
+        font-weight: 400;
+      }
+      label small {
+        font-weight: 400;
+      }
+      .grid {
+        display: grid;
+        grid-template-columns: minmax(266px, 31%) minmax(0, 1fr);
+        align-items: start;
+        gap: 22px;
+        margin-top: 28px;
+      }
+      aside {
+        padding: 14px;
+      }
+      .list {
+        display: grid;
+        gap: 4px;
+        margin-top: 12px;
+        max-height: 65vh;
+        overflow: auto;
+      }
+      .person {
+        border: 0;
+        text-align: left;
+        padding: 12px;
+        width: 100%;
+        min-width: 0;
+        background: transparent;
+        gap: 10px;
+      }
+      .person[aria-pressed="true"] {
+        background: #e4f5f0;
+        color: #055349;
+      }
+      .avatar {
+        border-radius: 12px;
+        background: #e7eef8;
+        color: #385781;
+        min-width: 38px;
+        height: 38px;
+        display: grid;
+        place-items: center;
+        font-weight: 700;
+      }
+      .big {
+        height: 50px;
+        min-width: 50px;
+        font-size: 20px;
+        color: var(--accent);
+        background: #def3ed;
+      }
+      .text {
+        min-width: 0;
+        overflow-wrap: anywhere;
+        flex: 1;
+      }
+      .text small {
+        display: block;
+        font-weight: 400;
+        margin-top: 3px;
+      }
+      .badge {
+        border-radius: 6px;
+        padding: 4px 8px;
+        font-size: 12px;
+        line-height: 1.3;
+        background: #edf2f8;
+        color: #3f587a;
+      }
+      .count {
+        font-size: 12px;
+        color: #556982;
+        padding: 2px 6px;
+        background: #fff;
+        border: 1px solid var(--border);
+        border-radius: 7px;
+      }
+      .detail {
+        padding: 24px;
+        min-width: 0;
+      }
+      .head {
+        padding-bottom: 22px;
+        border-bottom: 1px solid var(--border);
+        flex-wrap: wrap;
+      }
+      .section {
+        margin: 22px 0 14px;
+        flex-wrap: wrap;
+      }
+      .section h3 {
+        font-size: 18px;
+      }
+      .agent {
+        border: 1px solid var(--border);
+        border-radius: 12px;
+        margin-top: 14px;
+        overflow: hidden;
+      }
+      .agent .top {
+        padding: 16px;
+        background: #f8fafc;
+        flex-wrap: wrap;
+      }
+      .dot {
+        height: 9px;
+        width: 9px;
+        border-radius: 50%;
+        background: #169376;
+        display: inline-block;
+        flex-shrink: 0;
+      }
+      .off {
+        background: #9da7b7;
+      }
+      .key {
+        padding: 14px 16px;
+        border-top: 1px solid var(--border);
+        font-size: 14px;
+        flex-wrap: wrap;
+      }
+      .empty {
+        padding: 25px 12px;
+        text-align: center;
+        color: var(--dim);
+        font-size: 14px;
+      }
+      .actions {
+        flex-wrap: wrap;
+        justify-content: flex-end;
+        gap: 8px;
+      }
+      dialog {
+        width: min(460px, 92vw);
+        padding: 26px;
+        color: inherit;
+        box-shadow: 0 24px 80px #14213926;
+      }
+      dialog::backdrop {
+        background: #0d1d3466;
+      }
+      #notice {
+        position: fixed;
+        bottom: 22px;
+        left: 50%;
+        transform: translateX(-50%);
+        background: #15263b;
+        color: white;
+        padding: 12px 20px;
+        border-radius: 10px;
+        z-index: 5;
+        max-width: 90vw;
+      }
+      .error {
+        color: #ad2a26;
+        font-size: 14px;
+      }
+      .secret {
+        user-select: all;
+        background: #e9f6f2;
+        padding: 15px;
+        border-radius: 10px;
+        font-size: 15px;
+      }
+      @media (max-width: 720px) {
+        .grid {
+          grid-template-columns: 1fr;
+          gap: 14px;
+          margin-top: 16px;
+        }
+        .list {
+          max-height: 210px;
+        }
+        main {
+          padding-top: 24px;
+        }
+        nav small {
+          display: none;
+        }
+        .detail {
+          padding: 16px;
+        }
+        h1 {
+          font-size: 24px;
+        }
+        header,
+        .key {
+          flex-wrap: wrap;
+        }
+        .brand {
+          font-size: 16px;
+        }
+        .agent .top .actions {
+          width: 100%;
+          justify-content: start;
+        }
+        dialog {
+          padding: 20px;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <nav>
+      <div class="wrap">
+        <div class="brand row">
+          <svg
+            viewBox="0 0 32 32"
+            width="30"
+            height="30"
+            aria-hidden="true"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="3"
+          >
+            <path d="M6 10l10-6 10 6v12l-10 6-10-6zm0 0 10 6 10-6M16 16v12" />
+          </svg>
+          Crew Sync <small>Администрирование</small>
+        </div>
+        <div class="row" id="identity" hidden>
+          <span id="myName"></span><button id="exit">Выйти</button>
+        </div>
+      </div>
+    </nav>
+    <main class="wrap">
+      <form method="post" id="login" class="card" hidden>
+        <div>
+          <div class="eyebrow">Управление командой</div>
+          <h1>Вход администратора</h1>
+          <p class="muted">
+            Введите ключ администратора команды. Ключ агента для MCP здесь не подходит.
+          </p>
+        </div>
+        <label
+          >Ключ администратора<input
+            name="key"
+            type="password"
+            required
+            maxlength="256"
+            autocomplete="off"
+            placeholder="acsa_…"
+        /></label>
+        <div id="loginError" class="error" role="alert" hidden></div>
+        <button class="primary">Войти</button>
+      </form>
+      <section id="panel" hidden>
+        <header>
+          <div>
+            <h1>Пользователи</h1>
+            <p class="muted" id="stats"></p>
+          </div>
+          <button class="primary" id="addUser">+ Добавить пользователя</button>
+        </header>
+        <div class="grid">
+          <aside class="card">
+            <input
+              type="search"
+              id="search"
+              placeholder="Поиск по имени или агенту"
+              aria-label="Поиск по имени или агенту"
+            />
+            <div id="list" class="list"></div>
+          </aside>
+          <section class="card detail" id="detail"></section>
+        </div>
+      </section>
+    </main>
+    <div id="notice" role="status" hidden></div>
+    <dialog id="modal" aria-labelledby="title">
+      <form method="post" id="edit" autocomplete="off">
+        <h2 id="title"></h2>
+        <div id="fields"></div>
+        <div class="error" id="problem" role="alert" hidden></div>
+        <div class="actions">
+          <button type="button" id="cancel">Отмена</button
+          ><button class="primary" id="save">Создать</button>
+        </div>
+      </form>
+    </dialog>
+    <script nonce="{{nonce}}">
+      "use strict";
+      const $ = (id) => document.getElementById(id);
+      const make = (tag, text, cls = "") => {
+        const e = document.createElement(tag);
+        e.className = cls;
+        if (text !== undefined) e.textContent = text;
+        return e;
+      };
+      function box(cls, ...kids) {
+        const e = make("div", undefined, cls);
+        e.append(...kids);
+        return e;
+      }
+      function button(text, cb, cls = "") {
+        const b = make("button", text, cls);
+        b.type = "button";
+        b.onclick = cb;
+        return b;
+      }
+      let model,
+        selected,
+        operation,
+        busy = false,
+        timer;
+      function notice(text) {
+        clearTimeout(timer);
+        $("notice").textContent = text;
+        $("notice").hidden = false;
+        timer = setTimeout(() => ($("notice").hidden = true), 4500);
+      }
+      function signOut() {
+        model = null;
+        selected = null;
+        $("modal").close();
+        $("login").reset();
+        $("search").value = "";
+        $("myName").textContent = "";
+        $("list").replaceChildren();
+        $("detail").replaceChildren();
+        $("panel").hidden = $("identity").hidden = true;
+        $("login").hidden = false;
+      }
+      async function api(data) {
+        const res = await fetch(data ? "/admin" : "/admin?data=1", {
+          method: data ? "POST" : "GET",
+          mode: "same-origin",
+          cache: "no-store",
+          headers: data
+            ? { "Content-Type": "application/json", "X-Crew-CSRF": model?.csrf || "" }
+            : {},
+          body: data ? JSON.stringify(data) : undefined,
+        });
+        if (!res.ok) {
+          if (res.status === 401) {
+            signOut();
+            if (!data) return null;
+            throw Error(
+              data.op === "login"
+                ? "Проверьте ключ администратора."
+                : "Сеанс завершён. Войдите снова.",
+            );
+          }
+          throw Error(
+            {
+              400: "Проверьте значения полей.",
+              403: "Обновите страницу и войдите снова.",
+              404: "Запись не найдена. Обновите страницу.",
+              409: "Это имя уже занято или агент уже привязан.",
+              429: "Слишком много попыток. Повторите позже.",
+            }[res.status] ||
+              "Не удалось выполнить операцию. Обновите страницу и проверьте результат.",
+          );
+        }
+        return res.json();
+      }
+      async function load() {
+        const data = await api();
+        if (!data) return;
+        model = data;
+        selected =
+          selected || model.users.find((u) => u.handle === model.me)?.id || model.users[0]?.id;
+        $("login").hidden = true;
+        $("panel").hidden = $("identity").hidden = false;
+        $("myName").textContent = model.team + " / " + model.me;
+        $("stats").textContent =
+          "Учётных записей: " +
+          model.users.length +
+          "  ·  Агентов: " +
+          model.agents.length +
+          "  ·  Неотозванных ключей: " +
+          model.keys.length;
+        render();
+      }
+      const agentsFor = (u) => model.agents.filter((a) => a.owner === u.id);
+      function render() {
+        const q = $("search").value.toLowerCase().trim(),
+          list = $("list"),
+          out = $("detail");
+        list.replaceChildren();
+        out.replaceChildren();
+        for (const u of model.users) {
+          const agents = agentsFor(u);
+          if (
+            ![u.handle, u.name, ...agents.map((a) => a.name)].some((v) =>
+              v.toLowerCase().includes(q),
+            )
+          )
+            continue;
+          const b = button(
+            "",
+            () => {
+              selected = u.id;
+              render();
+            },
+            "person",
+          );
+          b.setAttribute("aria-pressed", String(u.id === selected));
+          b.append(
+            make("span", u.name.slice(0, 1).toUpperCase(), "avatar"),
+            box("text", make("span", u.name), make("small", "@" + u.handle)),
+            make("span", agents.length, "count"),
+          );
+          list.append(b);
+        }
+        if (!list.childElementCount) list.append(make("p", "Ничего не найдено", "empty"));
+        const u = model.users.find((u) => u.id === selected);
+        if (!u) return;
+        const agents = agentsFor(u),
+          free = model.agents.filter((a) => !a.owner);
+        out.append(
+          box(
+            "row head",
+            make("span", u.name.slice(0, 1).toUpperCase(), "avatar big"),
+            box("text", make("h2", u.name), make("small", "@" + u.handle)),
+            make("span", u.admin ? "Администратор" : "Пользователь", "badge"),
+          ),
+        );
+        const buttons = box("actions");
+        if (free.length) buttons.append(button("Привязать агента", () => openForm("assign", u)));
+        buttons.append(button("+ Добавить агента", () => openForm("agent", u), "primary"));
+        out.append(box("row between section", make("h3", "Агенты · " + agents.length), buttons));
+        if (!agents.length)
+          out.append(
+            make("div", "Добавьте агента для первого клиента, затем выдайте ему ключ.", "empty"),
+          );
+        for (const a of agents) {
+          const keys = model.keys.filter((k) => k.agent === a.name);
+          const tools = box("actions");
+          if (!a.disabled)
+            tools.append(
+              button("Выдать ключ", () => openForm("issue", u, a)),
+              button("Отключить", () => openForm("disable", u, a), "link danger"),
+            );
+          const card = box(
+            "agent",
+            box(
+              "row top",
+              make("span", "", "dot" + (a.disabled ? " off" : "")),
+              box("text", make("h3", a.name), make("small", a.disabled ? "Отключён" : "Активен")),
+              tools,
+            ),
+          );
+          if (!keys.length) card.append(make("div", "Ключей пока нет", "empty"));
+          for (const k of keys) {
+            const date = new Date(k.created_at).toLocaleDateString("ru-RU");
+            const used = k.last_used_at
+              ? new Date(k.last_used_at).toLocaleDateString("ru-RU")
+              : "нет";
+            card.append(
+              box(
+                "key",
+                box(
+                  "text",
+                  make("strong", k.label || "Без названия"),
+                  make("div", k.prefix + "…", "mono"),
+                  make("small", "Выдан " + date + " · Последнее использование: " + used),
+                ),
+                button("Отозвать", () => openForm("revoke", u, a, k), "link danger"),
+              ),
+            );
+          }
+          out.append(card);
+        }
+      }
+      function field(title, name, hint, slug = false) {
+        const label = make("label", title),
+          i = make("input");
+        i.name = name;
+        i.required = true;
+        i.maxLength = 64;
+        i.placeholder = hint;
+        if (slug) {
+          i.pattern = "[a-z0-9._\\-]+";
+          label.append(
+            i,
+            make("small", "Латиница в нижнем регистре, цифры, точка, дефис и подчёркивание."),
+          );
+        } else label.append(i);
+        $("fields").append(label);
+      }
+      function openForm(op, u, a, k) {
+        const f = $("fields");
+        f.replaceChildren();
+        f.className = "";
+        operation = { op };
+        $("problem").hidden = true;
+        $("cancel").textContent = "Отмена";
+        $("save").className = "primary";
+        $("save").textContent = "Создать";
+        if (op === "user") {
+          $("title").textContent = "Новый пользователь";
+          field("Имя", "name", "Иван Петров");
+          field("Логин", "handle", "ivan", true);
+          f.append(
+            make(
+              "small",
+              "Агентов и ключи вы добавите вручную. У пользователя не будет личного кабинета.",
+            ),
+          );
+        }
+        if (op === "agent") {
+          $("title").textContent = "Новый агент · " + u.name;
+          operation.owner = u.id;
+          field("Имя агента", "name", u.handle + "-chatgpt", true);
+        }
+        if (op === "assign") {
+          $("title").textContent = "Привязать агента · " + u.name;
+          operation.owner = u.id;
+          const sel = make("select");
+          sel.name = "name";
+          for (const item of model.agents.filter((a) => !a.owner))
+            sel.add(new Option(item.name, item.name));
+          f.append(sel, make("small", "Существующие ключи и история сохранятся."));
+          $("save").textContent = "Привязать";
+        }
+        if (op === "issue") {
+          $("title").textContent = "Ключ для " + a.name;
+          operation.agent = a.name;
+          field("Назначение", "label", "ChatGPT");
+          f.append(
+            make(
+              "small",
+              "Ключ даёт агенту доступ к общему пространству команды. Скопируйте его сразу после выдачи.",
+            ),
+          );
+          $("save").textContent = "Выдать ключ";
+        }
+        if (op === "disable" || op === "revoke") {
+          const revoke = op === "revoke",
+            act = revoke ? "Отозвать" : "Отключить";
+          if (revoke) operation.id = k.id;
+          else operation.agent = a.name;
+          $("title").textContent = act + (revoke ? " ключ?" : " агента?");
+          f.append(
+            make(
+              "p",
+              revoke
+                ? "Ключ " +
+                    k.prefix +
+                    "… агента " +
+                    a.name +
+                    " и связанный доступ OAuth перестанут работать."
+                : "Агент " +
+                    a.name +
+                    " потеряет доступ со всех клиентов. История сохранится. Вернуть доступ можно через CLI.",
+            ),
+          );
+          $("save").className = "primary danger";
+          $("save").textContent = act;
+        }
+        $("modal").showModal();
+      }
+      function showKey(key) {
+        operation = null;
+        $("title").textContent = "Ключ выдан";
+        $("cancel").textContent = "Готово";
+        $("save").textContent = "Скопировать";
+        $("fields").replaceChildren(
+          make(
+            "p",
+            "Сохраните ключ в менеджере паролей и передайте владельцу по защищённому каналу. После закрытия ключ больше не появится.",
+          ),
+          make("code", key, "secret"),
+        );
+      }
+      $("modal").onclose = () => {
+        $("fields").replaceChildren();
+        operation = null;
+      };
+      $("modal").oncancel = (e) => {
+        if (busy) e.preventDefault();
+      };
+      $("cancel").onclick = () => $("modal").close();
+      $("edit").onsubmit = async (e) => {
+        e.preventDefault();
+        if (busy) return;
+        if (!operation) {
+          try {
+            await navigator.clipboard.writeText($("fields").querySelector("code").textContent);
+            $("save").textContent = "Скопировано";
+          } catch {
+            $("save").textContent = "Выделите ключ вручную";
+          }
+          return;
+        }
+        busy = true;
+        $("save").disabled = $("cancel").disabled = true;
+        try {
+          const result = await api({ ...operation, ...Object.fromEntries(new FormData(e.target)) });
+          if (result.id) {
+            selected = result.id;
+            $("search").value = "";
+          }
+          if (result.key) showKey(result.key);
+          else {
+            $("modal").close();
+            notice("Изменения сохранены");
+          }
+          await load();
+        } catch (err) {
+          if ($("modal").open) {
+            $("problem").hidden = false;
+            $("problem").textContent = err.message;
+          } else notice(err.message);
+        } finally {
+          busy = false;
+          $("save").disabled = $("cancel").disabled = false;
+        }
+      };
+      $("login").onsubmit = async (e) => {
+        e.preventDefault();
+        if (busy) return;
+        busy = true;
+        try {
+          $("loginError").hidden = true;
+          await api({ op: "login", key: e.target.elements.key.value.trim() });
+          e.target.reset();
+          await load();
+        } catch (err) {
+          $("loginError").hidden = false;
+          $("loginError").textContent = err.message;
+        } finally {
+          busy = false;
+        }
+      };
+      $("exit").onclick = async () => {
+        try {
+          await api({ op: "logout" });
+          signOut();
+        } catch (err) {
+          notice(err.message);
+        }
+      };
+      $("search").oninput = render;
+      $("addUser").onclick = () => openForm("user");
+      window.addEventListener("pageshow", (e) => {
+        if (e.persisted) location.reload();
+      });
+      load().catch((e) => {
+        signOut();
+        notice(e.message);
+      });
+    </script>
+  </body>
+</html>

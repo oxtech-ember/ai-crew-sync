@@ -23,6 +23,17 @@ struct Cli {
 enum Command {
     /// Apply pending database migrations and exit.
     Migrate,
+    /// Enroll a team administrator locally. Prints the new key once.
+    PanelAdmin {
+        #[arg(long)]
+        team: String,
+        #[arg(long)]
+        user: String,
+        #[arg(long, default_value = "")]
+        display_name: String,
+        #[arg(long)]
+        attach_agent: Option<String>,
+    },
     /// Run the MCP server.
     Serve(ServeArgs),
     /// Manage teams.
@@ -927,6 +938,22 @@ async fn dispatch(command: Command, pool: sqlx::PgPool) -> anyhow::Result<()> {
         | Command::Context(_)
         | Command::Mcp(_) => unreachable!("handled in main"),
 
+        Command::PanelAdmin {
+            team,
+            user,
+            display_name,
+            attach_agent,
+        } => {
+            let key = ai_crew_sync::store::admin::enroll_panel(
+                &pool,
+                &team,
+                &user,
+                &display_name,
+                attach_agent.as_deref(),
+            )
+            .await?;
+            println!("{key}");
+        }
         Command::Migrate => {
             MIGRATOR.run(&pool).await?;
             println!("migrations applied");

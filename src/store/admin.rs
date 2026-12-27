@@ -951,3 +951,175 @@ mod tests {
         assert!(check_display("team name", Some("Acme\x1b[31m".into())).is_err());
     }
 }
+
+// Local enrollment and web operations use the same audit trail as the CLI.
+async fn insert_user(
+    tx: &mut sqlx::PgConnection,
+    actor: Actor,
+    team: Uuid,
+    handle: &str,
+    display: &str,
+    allow_existing: bool,
+) -> BusResult<Uuid> {
+    let handle = check_name("handle", handle)?;
+    let display =
+        check_display("display name", Some(display.to_owned()))?.unwrap_or_else(|| handle.clone());
+    let result = sqlx::query_scalar::<_, Uuid>(
+        "INSERT INTO team_users(team_id,handle,display_name) VALUES($1,$2,$3)
+         ON CONFLICT (team_id,handle) DO NOTHING RETURNING id",
+    )
+    .bind(team)
+    .bind(&handle)
+    .bind(display)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if let Some(id) = result {
+        audit(
+            tx,
+            actor,
+            "user.create",
+            Some(team),
+            Some(id),
+            serde_json::json!({"handle":handle}),
+        )
+        .await?;
+        Ok(id)
+    } else if allow_existing {
+        Ok(
+            sqlx::query_scalar("SELECT id FROM team_users WHERE team_id=$1 AND handle=$2")
+                .bind(team)
+                .bind(handle)
+                .fetch_one(&mut *tx)
+                .await?,
+        )
+    } else {
+        Err(BusError::conflict("user already exists"))
+    }
+}
+
+async fn link_agent(
+    tx: &mut sqlx::PgConnection,
+    actor: Actor,
+    team: Uuid,
+    owner: Uuid,
+    name: &str,
+) -> BusResult<()> {
+    let id = sqlx::query_scalar::<_, Uuid>(
+        "UPDATE agents SET owner_id=$1 WHERE team_id=$2 AND name=$3
+         AND (owner_id  IS NULL OR owner_id=$1) RETURNING id",
+    )
+    .bind(owner)
+    .bind(team)
+    .bind(name)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| BusError::conflict("agent is missing or already assigned"))?;
+    audit(
+        tx,
+        actor,
+        "agent.assign",
+        Some(team),
+        Some(id),
+        serde_json::json!({"owner":owner}),
+    )
+    .await
+}
+
+/// Local operator only. Never enroll an account via the agent API.
+pub async fn enroll_panel(
+    pool: &PgPool,
+    slug: &str,
+    handle: &str,
+    display: &str,
+    agent: Option<&str>,
+) -> BusResult<String> {
+    let team = team_id_by_slug(pool, slug).await?;
+    let mut tx = pool.begin().await?;
+    let owner = insert_user(&mut tx, Actor::Cli, team, handle, display, true).await?;
+    if let Some(name) = agent {
+        link_agent(&mut tx, Actor::Cli, team, owner, name).await?;
+    }
+    let raw = generate_admin_token();
+    let prefix = token_prefix(&raw);
+    let id = sqlx::query_scalar::<_, Uuid>(
+        "INSERT INTO admin_tokens(team_id,owner_id,token_hash,prefix,label)
+         VALUES($1,$2,$3,$4 ,'Admin panel') RETURNING id",
+    )
+    .bind(team)
+    .bind(owner)
+    .bind(hash_token(&raw))
+    .bind(&prefix)
+    .fetch_one(&mut *tx)
+    .await?;
+    audit(
+        &mut tx,
+        Actor::Cli,
+        "admin.grant",
+        Some(team),
+        Some(id),
+        serde_json::json!({"owner":owner,"prefix":prefix}),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(raw)
+}
+
+pub(crate) async fn panel_user(
+    pool: &PgPool,
+    actor: Actor,
+    team: Uuid,
+    handle: &str,
+    display: &str,
+) -> BusResult<Uuid> {
+    let mut tx = pool.begin().await?;
+    let id = insert_user(&mut tx, actor, team, handle, display, false).await?;
+    tx.commit().await?;
+    Ok(id)
+}
+
+pub(crate) async fn panel_agent(
+    pool: &PgPool,
+    actor: Actor,
+    team: Uuid,
+    owner: Uuid,
+    name: &str,
+    assign: bool,
+) -> BusResult<()> {
+    let name = check_name("agent name", name)?;
+    let mut tx = pool.begin().await?;
+    let exists: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM team_users WHERE id=$1 AND team_id=$2)")
+            .bind(owner)
+            .bind(team)
+            .fetch_one(&mut *tx)
+            .await?;
+    if !exists {
+        return Err(BusError::not_found("user"));
+    }
+    if assign {
+        link_agent(&mut tx, actor, team, owner, &name).await?;
+    } else {
+        // No upsert: never adopt or reactivate an existing agent on a name collision.
+        let id = sqlx::query_scalar::<_, Uuid>(
+            "INSERT INTO agents(team_id,owner_id,name) VALUES($1,$2,$3)
+         ON CONFLICT (team_id,name) DO NOTHING RETURNING id",
+        )
+        .bind(team)
+        .bind(owner)
+        .bind(&name)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| BusError::conflict("agent already exists"))?;
+        audit(
+            &mut tx,
+            actor,
+            "agent.create",
+            Some(team),
+            Some(id),
+            serde_json::json!({"owner":owner,"name":name}),
+        )
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
