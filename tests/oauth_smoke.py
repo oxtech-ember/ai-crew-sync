@@ -76,6 +76,8 @@ state = secrets.token_urlsafe(32)
 query = dict(client_id=cid, response_type="code", redirect_uri=callback, state=state,
              resource=resource, scope="mcp", code_challenge=challenge, code_challenge_method="S256")
 headers, page = call("/oauth/authorize?" + urlencode(query), 200)
+# The browser needs the actual origin for the consent form POST.
+assert headers.get_all("Referrer-Policy") == ["strict-origin"]
 cookie = headers["Set-Cookie"].split(";")[0]
 nonce = cookie.split("=", 1)[1]
 assert nonce.encode() in page and "Secure" in headers["Set-Cookie"]

@@ -110,7 +110,7 @@ pub fn routes(db: PgPool) -> Router<PgPool> {
         .layer(axum::middleware::map_response(|mut response: Response| async move {
             let h = response.headers_mut();
             h.insert(header::CACHE_CONTROL,header::HeaderValue::from_static("no-store"));
-            h.insert(header::REFERRER_POLICY,header::HeaderValue::from_static("no-referrer"));
+            h.entry(header::REFERRER_POLICY).or_insert(header::HeaderValue::from_static("no-referrer"));
             h.insert(header::CONTENT_SECURITY_POLICY,header::HeaderValue::from_static("default-src 'none'; frame-ancestors 'none'; base-uri 'none'; style-src 'unsafe-inline'"));
             h.insert(header::X_CONTENT_TYPE_OPTIONS,header::HeaderValue::from_static("nosniff"));
             response
@@ -223,7 +223,12 @@ async fn allow(State(s): State<Provider>, Query(a): Query<Authorize>) -> Reply {
         "__Host-crew_consent={nonce}; Path=/; Max-Age=300; Secure; HttpOnly; SameSite=Strict"
     );
     Ok((
-        [(header::SET_COOKIE, cookie)],
+        [
+            (header::SET_COOKIE, cookie),
+            // A browser posts Origin: null under no-referrer. Keep the
+            // origin for CSRF validation without exposing the query string.
+            (header::REFERRER_POLICY, "strict-origin".to_owned()),
+        ],
         Html(include_str!("consent.html").replace("{{nonce}}", &nonce)),
     )
         .into_response())

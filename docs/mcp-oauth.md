@@ -19,6 +19,8 @@ The server does not offer OpenID Connect, password grants, client credentials or
 | `/mcp` | Streamable HTTP |
 
 Use a dedicated origin or share the origin only with trusted applications.
+Preserve the single `Referrer-Policy: strict-origin` header on the consent page.
+A proxy that forces `no-referrer` can make browsers send `Origin: null` on form submission. The server rejects that request.
 Serve the consent page and its submission from the same instance. Pending forms expire after five minutes and live in memory.
 The authorization endpoints have process-wide limits. Apply per-client request limits at the ingress where available.
 Registration accepts up to 4,096 clients. Monitor the client count and review unused registrations before removing them.
