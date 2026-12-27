@@ -44,6 +44,13 @@ Reusing an old refresh token invalidates its grant. The revocation endpoint acce
 Revoking the parent agent token or disabling the agent also prevents use of dependent credentials.
 The database stores digests and the parent token ID. It does not store the original secrets.
 
+## Chat labels
+
+A single grant can serve several conversations. [Session selection](../README.md#sessions-one-agent-several-windows)
+uses each tool call's metadata or an explicit label. It does not depend on the
+lifetime of an access token. A metadata label separates work inside an agent,
+without proving a registered window identity.
+
 ## Verification and rollback
 
 Run `python3 tests/oauth_smoke.py https://crew.example.org` with a temporary test agent token on standard input from a secret manager.

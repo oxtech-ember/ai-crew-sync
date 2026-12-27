@@ -3191,6 +3191,44 @@ async fn dashboard_requires_a_token_and_renders_team_state() {
 // ------------------------------------------------------------------ sessions --
 
 #[tokio::test]
+async fn tool_metadata_separates_two_chats_on_one_connection() {
+    let h = require_db!("t_chat_metadata");
+    let token = seed_agent(&h.pool, "acme", "alex").await;
+    let client = connect(&h.base, &token).await;
+    async fn from_chat(c: &Client, thread: &str, tool: &'static str, args: Value) -> Value {
+        let mut params = CallToolRequestParams::new(tool);
+        params.arguments = args.as_object().cloned();
+        let mut meta = rmcp::model::JsonObject::new();
+        meta.insert("threadId".into(), json!(thread));
+        params.meta = Some(rmcp::model::RequestMetaObject::from(meta));
+        c.call_tool(params)
+            .await
+            .unwrap()
+            .structured_content
+            .unwrap()
+    }
+    let a = from_chat(&client, "a", "whoami", json!({})).await;
+    let b = from_chat(&client, "b", "whoami", json!({})).await;
+    assert_eq!(a["agent_id"], b["agent_id"]);
+    assert_eq!(a["session"], ai_crew_sync::context::session_for_host("a"));
+    assert_ne!(a["session"], b["session"]);
+    assert_eq!(a["session_source"], "threadId");
+    for chat in ["a", "b"] {
+        from_chat(&client, chat, "heartbeat", json!({"repo":chat})).await;
+    }
+    let board = call(&client, "list_agents", json!({})).await;
+    assert_eq!(board["agents"][0]["sessions"].as_array().unwrap().len(), 2);
+    let args = json!({"name":"test-resource"});
+    for (chat, allowed) in [("a", true), ("b", false), ("a", true)] {
+        let lock = from_chat(&client, chat, "acquire_lock", args.clone()).await;
+        assert_eq!(lock["acquired"], allowed);
+    }
+    assert!(call(&client, "whoami", json!({})).await["session"].is_null());
+    let _ = client.cancel().await;
+    h.shutdown().await;
+}
+
+#[tokio::test]
 async fn one_token_carries_several_sessions_without_splitting_identity() {
     let h = require_db!("t_session_ctx");
     let token = seed_agent(&h.pool, "layerv", "joaquin").await;

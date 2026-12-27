@@ -120,7 +120,16 @@ impl Bus {
 /// tool call. The bearer middleware put it there; if it is missing, something
 /// is routing around authentication and we refuse rather than guess.
 pub fn auth_of(ctx: &RequestContext<rmcp::RoleServer>) -> Result<AuthCtx, ErrorData> {
-    ctx.extensions
+    Ok(request_identity(ctx)?.0)
+}
+
+/// Resolve a label per call, never per HTTP connection or OAuth grant. Labels
+/// only partition an agent's work. They never confer authenticated seat rights.
+fn request_identity(
+    ctx: &RequestContext<rmcp::RoleServer>,
+) -> Result<(AuthCtx, &'static str), ErrorData> {
+    let mut auth = ctx
+        .extensions
         .get::<http::request::Parts>()
         .and_then(|parts| parts.extensions.get::<AuthCtx>())
         .cloned()
@@ -129,7 +138,34 @@ pub fn auth_of(ctx: &RequestContext<rmcp::RoleServer>) -> Result<AuthCtx, ErrorD
                 "no authentication context on this request; the server is misconfigured",
                 None,
             )
-        })
+        })?;
+    let source = if auth.session_id.is_some() {
+        "credential"
+    } else if !auth.session.is_empty() {
+        "X-Crew-Session"
+    } else if let Some((key, id)) = conversation_id(&ctx.meta) {
+        auth.session = crate::context::session_for_host(id);
+        key
+    } else {
+        "shared"
+    };
+    Ok((auth, source))
+}
+
+fn conversation_id(meta: &rmcp::model::RequestMetaObject) -> Option<(&'static str, &str)> {
+    // Only conversation-scoped fields. Never guess from user, client,
+    // request, connection, or OAuth identifiers.
+    [
+        "threadId",
+        "openai/session",
+        "antigravity.google/conversation_id",
+    ]
+    .into_iter()
+    .find_map(|key| {
+        let id = meta.0.0.get(key)?.as_str()?.trim();
+        (!id.is_empty() && id.len() <= 1024 && !id.chars().any(char::is_control))
+            .then_some((key, id))
+    })
 }
 
 #[tool_router(router = core_router, vis = "pub")]
@@ -143,8 +179,11 @@ impl Bus {
         &self,
         ctx: RequestContext<rmcp::RoleServer>,
     ) -> Result<Json<WhoAmI>, ErrorData> {
-        let auth = auth_of(&ctx)?;
-        Ok(Json(store::whoami(&self.db, &auth).await?))
+        let (auth, source) = request_identity(&ctx)?;
+        let mut me = store::whoami(&self.db, &auth).await?;
+        me.session_source = Some(source);
+        me.thread_id_present = Some(ctx.meta.0.0.contains_key("threadId"));
+        Ok(Json(me))
     }
 
     #[tool(

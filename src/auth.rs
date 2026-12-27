@@ -53,10 +53,10 @@ pub struct AuthCtx {
     pub team_id: Uuid,
     pub team_slug: String,
     /// Which of the agent's concurrent working contexts is calling. Empty is
-    /// the shared session: what every client that sends no header gets, and
+    /// the shared session when no header or chat metadata is supplied, and
     /// what every row created before sessions existed carries.
     ///
-    /// This is deliberately *not* identity. It arrives from a header rather
+    /// This is deliberately *not* identity. It arrives from a header or metadata rather
     /// than from the token, so it is caller-controlled and must never be used
     /// to decide **which agent** is speaking — only to partition that agent's
     /// own presence, claims and locks.

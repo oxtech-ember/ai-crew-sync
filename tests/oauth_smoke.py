@@ -51,6 +51,38 @@ def initialize(token):
     assert b'"serverInfo"' in result
 
 
+def whoami(token, metadata, label=None):
+    headers = {"Accept": "application/json, text/event-stream", "Authorization": "Bearer " + token}
+    if label:
+        headers["X-Crew-Session"] = label
+    _, raw = call("/mcp", 200, obj={
+        "jsonrpc": "2.0", "method": "tools/call", "id": 2,
+        "params": {"name": "whoami", "arguments": {}, "_meta": metadata}
+    }, headers=headers)
+    if raw.lstrip().startswith(b"{"):
+        reply = json.loads(raw)
+    else:
+        reply = next(json.loads(line[5:]) for line in raw.splitlines()
+                     if line.startswith(b"data:") and b'"result"' in line)
+    return reply["result"]["structuredContent"]
+
+
+def chat_sessions(token):
+    first = whoami(token, {"threadId": "conversation-one"})
+    second = whoami(token, {"threadId": "conversation-two"})
+    assert first["agent_id"] == second["agent_id"]
+    assert first["thread_id_present"] and first["session_source"] == "threadId"
+    assert first["session"] and first["session"] != second["session"]
+    assert "conversation-one" not in first["session"]
+    assert whoami(token, {"threadId": "conversation-one"})["session"] == first["session"]
+    web = whoami(token, {"openai/session": "web-chat"})
+    assert web["session_source"] == "openai/session" and not web["thread_id_present"]
+    assert web["session"] and not web.get("session_identity")
+    assert whoami(token, {"threadId": "conversation-one"}, "manual")["session"] == "manual"
+    assert whoami(token, {"threadId": "  ", "progressToken": 7})["session"] is None
+    return first["session"]
+
+
 meta = json.loads(call("/.well-known/oauth-protected-resource/mcp", 200)[1])
 assert meta["resource"] == resource and meta["authorization_servers"] == [issuer]
 info = json.loads(call("/.well-known/oauth-authorization-server", 200)[1])
@@ -93,10 +125,12 @@ data = dict(auth, grant_type="authorization_code", resource=resource,
             redirect_uri=callback, code=params["code"][0], code_verifier=verifier)
 grant = json.loads(call("/oauth/token", 200, form=data, headers=extra)[1])
 initialize(grant["access_token"])
+chat = chat_sessions(grant["access_token"])
 renewed = json.loads(call("/oauth/token", 200, form=dict(auth, grant_type="refresh_token",
                      refresh_token=grant["refresh_token"], resource=resource), headers=extra)[1])
 assert renewed["refresh_token"] != grant["refresh_token"]
 initialize(renewed["access_token"])
+assert whoami(renewed["access_token"], {"threadId": "conversation-one"})["session"] == chat
 call("/oauth/revoke", 200, form=dict(auth, token=renewed["refresh_token"]), headers=extra)
 call("/mcp", 401, obj={}, headers={"Authorization": "Bearer " + renewed["access_token"]})
 print("Discovery, DCR, consent, PKCE, MCP, rotation and revocation passed:", client_name, method)

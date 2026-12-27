@@ -29,11 +29,14 @@ pub struct WhoAmI {
     pub agent_id: String,
     pub team: String,
     pub team_id: String,
-    /// Which of your concurrent working contexts this connection is, taken
-    /// from the `X-Crew-Session` header — usually the repository you are in.
-    /// `null` means the shared session: you sent no header, and your presence,
-    /// task claims and locks are not separated from your other sessions.
+    /// Working context for presence, claims and locks. Null means shared.
     pub session: Option<String>,
+    /// Origin of the label on this call. Metadata labels are not credentials.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_source: Option<&'static str>,
+    /// Whether this tool call carried the threadId metadata field.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thread_id_present: Option<bool>,
     /// Discovery labels this session last published with `heartbeat`
     /// (`project`, `role`). Absent until set, so a client that never labels
     /// its windows sees exactly the response it saw before.

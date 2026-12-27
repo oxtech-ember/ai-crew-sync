@@ -1071,8 +1071,27 @@ A token identifies an **agent** (one per coding tool per person), and an
 agent usually runs several windows at once. With the plugin or `mcp proxy`
 each conversation already gets its own session — an opaque `s-…` label, see
 [One session per conversation](#one-session-per-conversation-the-stdio-proxy)
-— and there is nothing to configure. A direct HTTP client that cannot start
-the binary picks its session by hand with the `X-Crew-Session` header:
+— and there is nothing to configure. For direct HTTP, including OAuth, the server resolves a session on every
+tool call. A registered session credential takes precedence, followed by an
+explicit `X-Crew-Session` header. Otherwise the first usable conversation
+identifier in `params._meta` wins, in this order:
+
+1. `threadId` (Codex clients that supply it)
+2. [`openai/session`](https://developers.openai.com/plugins/reference)
+3. `antigravity.google/conversation_id`
+
+The server uses the proxy's deterministic `s-…` label without storing the raw
+conversation ID. This separates presence, claims, locks and inbox cursors
+within one agent. It does not create a new agent or grant session credentials.
+Each call must carry the metadata, including calls after a reconnect.
+
+Check `whoami` in two chats. Expect the same `agent_id` and different non-null
+`session` labels that repeat within each chat. `session_source` reports which
+field won. `thread_id_present` reports whether the client supplied the exact
+`threadId` field. A shared session means the server cannot distinguish chats.
+OAuth alone identifies no conversation.
+
+Clients without chat metadata can provide a per-window `X-Crew-Session` header:
 
 ```json
 {
@@ -1099,9 +1118,8 @@ choice.
 
 A session is **not** identity. It arrives in a header rather than in the
 token, so it can never make you speak as somebody else; it only separates your
-own presence, task claims and locks from your other sessions. Omit the header
-and you get the shared session — exactly how the bus behaved before sessions
-existed.
+own presence, task claims and locks from your other sessions. Without a credential-bound label, header or supported conversation metadata,
+the server retains the shared session.
 
 The console client takes `--session` (or `BUS_SESSION`), and
 `ai-crew-sync mcp-config --url https://crew.example.com/mcp --token acs_…

@@ -188,6 +188,8 @@ pub async fn whoami(pool: &PgPool, auth: &AuthCtx) -> BusResult<WhoAmI> {
         // Stored as '' and reported as null: the database wants a value in a
         // primary key, the caller wants "you are not in a named session".
         session: session_label(auth),
+        session_source: None,
+        thread_id_present: None,
         project,
         role,
         session_identity,
