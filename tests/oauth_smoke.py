@@ -93,7 +93,11 @@ def whoami(token, metadata, label=None, extra_headers=None):
 
 
 def check_refresh(token):
-    # Exercise the shared fallback without guessing a Grok chat identifier.
+    if client_name == "Grok":
+        key = "gen_ai.conversation.id"
+        a, b = (whoami(token, {key: c * 64}) for c in "ab")
+        assert a["session_source"] == key and a["session"] != b["session"]
+        assert whoami(token, {key: "a" * 64})["session"] == a["session"]
     if client_name in ("Example", "Grok"):
         check_tool_help(token)
         assert whoami(token, {})["session_source"] == "shared"
@@ -128,7 +132,7 @@ def check_diagnostics(token):
         assert "diagnostics" not in info
         return
     diag = info["diagnostics"]
-    assert set(diag) == {"meta_keys", "header_names", "omitted"}
+    assert diag["raw_meta_keys"] == diag["meta_keys"]
     assert {"example/chat_id", "nested"} <= set(diag["meta_keys"])
     assert "x-example-chat" in diag["header_names"]
     assert not diag["omitted"]

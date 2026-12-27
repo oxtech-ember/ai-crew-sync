@@ -435,6 +435,9 @@ pub fn build_router(pool: PgPool, opts: &ServeOptions, ct: CancellationToken) ->
 
     let mcp_routes = Router::new()
         .nest_service("/mcp", mcp)
+        .route_layer(axum::middleware::from_fn(
+            crate::tools::diagnostics::capture,
+        ))
         // Every /mcp request must carry a valid bearer token; the middleware
         // injects the resolved AuthCtx that tool handlers read, and charges
         // the per-token rate limit.

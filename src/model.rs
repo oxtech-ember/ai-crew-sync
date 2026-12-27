@@ -26,6 +26,8 @@ pub fn ts_opt(dt: Option<chrono::DateTime<chrono::Utc>>) -> Option<String> {
 pub struct RequestDiagnostics {
     /// Top-level names in the MCP request metadata seen by the tool.
     pub meta_keys: Vec<String>,
+    /// Names in params._meta before MCP decoding. Null if not inspected.
+    pub raw_meta_keys: Option<Vec<String>>,
     /// Names at the application boundary, after any reverse proxy.
     pub header_names: Vec<String>,
     /// At least one name was filtered or exceeded the output limit.

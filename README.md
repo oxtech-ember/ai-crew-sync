@@ -1080,6 +1080,7 @@ identifier in `params._meta` wins, in this order:
 2. [`openai/session`](https://developers.openai.com/plugins/reference)
 3. `com.anthropic/session` (Claude clients that supply a conversation string)
 4. `antigravity.google/conversation_id`
+5. `gen_ai.conversation.id` ([Grok Bot](https://docs.grok.com/grok-bot/mcp) when supplied)
 
 The server uses the proxy's deterministic `s-…` label without storing the raw
 conversation ID. This separates presence, claims, locks and inbox cursors

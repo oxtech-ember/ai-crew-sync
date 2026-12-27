@@ -1,6 +1,6 @@
 pub mod attachments;
 pub mod conversations;
-mod diagnostics;
+pub(crate) mod diagnostics;
 pub mod events;
 pub mod locks;
 pub mod messaging;
@@ -29,8 +29,8 @@ use crate::{
 
 pub const INSTRUCTIONS: &str = r#"
 A user can have several agents on a team. One agent can serve many chats.
-Start with whoami. The client can identify each chat automatically through
-openai/session, com.anthropic/session or threadId. A null session means shared.
+Start with whoami. The client can identify each chat automatically.
+A null session means shared.
 Only clients that manage separate session credentials need register_session.
 
 Use list_agents to find agents and list_sessions for chat addresses.
@@ -141,6 +141,7 @@ fn conversation_id(meta: &rmcp::model::RequestMetaObject) -> Option<(&'static st
         "openai/session",
         "com.anthropic/session",
         "antigravity.google/conversation_id",
+        "gen_ai.conversation.id",
     ]
     .into_iter()
     .find_map(|key| {

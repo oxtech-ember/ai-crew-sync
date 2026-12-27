@@ -44,6 +44,45 @@ fn names<'a>(keys: impl Iterator<Item = &'a str>, omitted: &mut bool) -> Vec<Str
     result
 }
 
+#[derive(Clone)]
+struct WireKeys(Vec<String>, bool);
+
+// After authentication, before rmcp. Skip large or unbounded bodies.
+pub(crate) async fn capture(
+    mut req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::body::{Body, HttpBody, to_bytes};
+    const MAX: usize = 64 * 1024;
+    if req.method() == http::Method::POST
+        && req
+            .body()
+            .size_hint()
+            .upper()
+            .is_some_and(|n| n <= MAX as u64)
+        && let Some(auth) = req.extensions().get::<AuthCtx>()
+        && let Ok(selector) = std::env::var("BUS_WHOAMI_DIAGNOSTICS")
+        && selected(&selector, &auth.team_slug, &auth.agent_name)
+    {
+        let Ok(bytes) = to_bytes(std::mem::take(req.body_mut()), MAX).await else {
+            return axum::response::IntoResponse::into_response(http::StatusCode::BAD_REQUEST);
+        };
+        if let Ok(call) = serde_json::from_slice::<serde_json::Value>(&bytes)
+            && call["method"] == "tools/call"
+            && call["params"]["name"] == "whoami"
+        {
+            let mut omitted = false;
+            let keys = call["params"]["_meta"]
+                .as_object()
+                .map(|meta| names(meta.keys().map(String::as_str), &mut omitted))
+                .unwrap_or_default();
+            req.extensions_mut().insert(WireKeys(keys, omitted));
+        }
+        *req.body_mut() = Body::from(bytes);
+    }
+    next.run(req).await
+}
+
 pub(super) fn inventory(
     ctx: &RequestContext<RoleServer>,
     auth: &AuthCtx,
@@ -56,7 +95,18 @@ pub(super) fn inventory(
     let mut omitted = false;
     let meta_keys = names(ctx.meta.0.0.keys().map(String::as_str), &mut omitted);
     let header_names = names(parts.headers.keys().map(|key| key.as_str()), &mut omitted);
+    let raw_meta_keys = parts.extensions.get::<WireKeys>().map(|wire| {
+        omitted |= wire.1;
+        let key = "gen_ai.conversation.id";
+        tracing::info!(
+            at_ingress = wire.0.iter().any(|k| k == key),
+            at_handler = meta_keys.iter().any(|k| k == key),
+            "whoami conversation field"
+        );
+        wire.0.clone()
+    });
     Some(RequestDiagnostics {
+        raw_meta_keys,
         meta_keys,
         header_names,
         omitted,

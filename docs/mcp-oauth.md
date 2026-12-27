@@ -117,6 +117,10 @@ agent. Unset the variable and restart to disable it. It is disabled by default.
 
 Each `whoami` response then includes a `diagnostics` object for that request only:
 
+- `raw_meta_keys` lists names in `params._meta` before MCP decoding.
+  It is null if inspection was skipped, including requests without a known
+  upper size bound of 64 KiB or less. For inspected calls, the server logs
+  only whether `gen_ai.conversation.id` was present before and after decoding.
 - `meta_keys` lists top-level MCP metadata names visible to the handler.
 - `header_names` lists HTTP header names as received by the application.
   Reverse proxies and the MCP transport can add, remove or normalize fields.
