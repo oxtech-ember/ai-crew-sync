@@ -19590,3 +19590,85 @@ async fn closing_during_a_delayed_tool_list_keeps_the_rotated_credential() {
     let _ = std::fs::remove_dir_all(&dir);
     h.shutdown().await;
 }
+
+#[tokio::test]
+async fn modern_chat_gets_catalogue_changes_on_its_subscription() {
+    use rmcp::model::{ServerNotification, SubscriptionFilter};
+    use std::time::Duration;
+    let h = require_db!("t_catalogue_sub");
+    let token = seed_agent(&h.pool, "acme", "joaquin").await;
+    let mut config = StreamableHttpClientTransportConfig::with_uri(format!("{}/mcp", h.base));
+    config.auth_header = Some(token);
+    config.allow_stateless = true;
+    let client = connect_modern(StreamableHttpClientTransport::from_config(config)).await;
+    let mut sub = client
+        .listen(SubscriptionFilter::builder().tools_list_changed().build())
+        .await
+        .unwrap();
+    assert_eq!(sub.acknowledged().tools_list_changed, Some(true));
+    let event = tokio::time::timeout(Duration::from_secs(3), sub.next())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        event,
+        Some(ServerNotification::ToolListChangedNotification(_))
+    ));
+    let before = client.list_all_tools().await.unwrap();
+    assert!(!before.iter().any(|t| t.name == "create_conversation"));
+    enable_conversations(&h.pool, "acme").await;
+    let event = tokio::time::timeout(Duration::from_secs(40), sub.next())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        event,
+        Some(ServerNotification::ToolListChangedNotification(_))
+    ));
+    let after = client.list_all_tools().await.unwrap();
+    assert!(after.iter().any(|t| t.name == "create_conversation"));
+    drop(sub);
+    let _ = client.cancel().await;
+    h.shutdown().await;
+}
+
+/// A local chat can outlive a remote server and its old tools/list.
+#[tokio::test]
+async fn proxy_refreshes_tools_without_restarting_the_chat() {
+    use rmcp::model::{ServerNotification, SubscriptionFilter};
+    let h = require_db!("t_proxy_catalogue_sub");
+    let token = seed_agent(&h.pool, "acme", "joaquin").await;
+    let dir = proxy_config_dir(&h.base, &[("acme", "acme", "joaquin", &token)]);
+    let repo = dir.join("market-data");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::write(repo.join(".acs.toml"), "profile = \"acme\"\n").unwrap();
+    let proxy = connect_modern(proxy_transport(&dir, &repo, &[], &[])).await;
+    let mut sub = proxy
+        .listen(SubscriptionFilter::builder().tools_list_changed().build())
+        .await
+        .unwrap();
+    let before = proxy.list_all_tools().await.unwrap();
+    assert!(before.iter().any(|t| t.name == "whoami"));
+    assert!(!before.iter().any(|t| t.name == "create_conversation"));
+    enable_conversations(&h.pool, "acme").await;
+    let event = tokio::time::timeout(std::time::Duration::from_secs(80), sub.next())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        event,
+        Some(ServerNotification::ToolListChangedNotification(_))
+    ));
+    assert!(
+        proxy
+            .list_all_tools()
+            .await
+            .unwrap()
+            .iter()
+            .any(|t| t.name == "create_conversation")
+    );
+    drop(sub);
+    let _ = proxy.cancel().await;
+    let _ = std::fs::remove_dir_all(&dir);
+    h.shutdown().await;
+}

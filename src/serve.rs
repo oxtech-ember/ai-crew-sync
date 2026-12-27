@@ -416,16 +416,9 @@ pub fn build_router(pool: PgPool, opts: &ServeOptions, ct: CancellationToken) ->
 
     let mcp: StreamableHttpService<Bus, LocalSessionManager> = StreamableHttpService::new(
         {
-            let pool = pool.clone();
-            let hub = hub.clone();
-            let backends = backends.clone();
-            move || {
-                Ok(Bus::with_backends(
-                    pool.clone(),
-                    hub.clone(),
-                    backends.clone(),
-                ))
-            }
+            // Clone one bus per request so refresh hints share a bounded cache.
+            let bus = Bus::with_backends(pool.clone(), hub.clone(), backends.clone());
+            move || Ok(bus.clone())
         },
         Default::default(),
         config,

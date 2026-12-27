@@ -57,6 +57,7 @@ def initialize(token):
         "protocolVersion": "2025-06-18", "capabilities": {},
         "clientInfo": {"name": client_name, "version": "1"}
     })
+    assert info["capabilities"]["tools"]["listChanged"] is True
     assert "serverInfo" in info and "from/from_session" in info["instructions"]
 
 
@@ -87,6 +88,26 @@ def whoami(token, metadata, label=None, extra_headers=None):
         reply = next(json.loads(line[5:]) for line in raw.splitlines()
                      if line.startswith(b"data:") and b'"result"' in line)
     return reply["result"]["structuredContent"]
+
+
+def check_refresh(token):
+    key = "com.anthropic/session" if client_name == "Claude" else "openai/session"
+    for chat in ("fresh-a", "fresh-b"):
+        for expected in (1, 0):
+            _, raw = call("/mcp", 200, obj={
+                "jsonrpc": "2.0", "method": "tools/call", "id": 3,
+                "params": {"name": "whoami", "arguments": {}, "_meta": {key: chat}}
+            }, headers={"Accept": "application/json, text/event-stream",
+                        "MCP-Protocol-Version": "2025-06-18",
+                        "Authorization": "Bearer " + token})
+            frames = ([json.loads(raw)] if raw.lstrip().startswith(b"{") else
+                      [json.loads(line[5:]) for line in raw.splitlines() if line.startswith(b"data:") and line[5:].strip()])
+            assert len(frames) == expected + 1, len(frames)
+            if expected:
+                assert frames[0]["method"] == "notifications/tools/list_changed"
+                check_tool_help(token)
+            assert frames[-1]["id"] == 3
+            assert frames[-1]["result"]["structuredContent"]["session_source"] == key
 
 
 def check_diagnostics(token):
@@ -182,7 +203,7 @@ data = dict(auth, grant_type="authorization_code", resource=resource,
             redirect_uri=callback, code=params["code"][0], code_verifier=verifier)
 grant = json.loads(call("/oauth/token", 200, form=data, headers=extra)[1])
 initialize(grant["access_token"])
-check_tool_help(grant["access_token"])
+check_refresh(grant["access_token"])
 check_diagnostics(grant["access_token"])
 chat = chat_sessions(grant["access_token"])
 renewed = json.loads(call("/oauth/token", 200, form=dict(auth, grant_type="refresh_token",

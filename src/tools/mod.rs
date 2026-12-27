@@ -6,6 +6,7 @@ pub mod locks;
 pub mod messaging;
 pub mod notes;
 pub mod presence;
+pub(crate) mod refresh;
 pub mod tasks;
 
 use rmcp::{
@@ -61,6 +62,7 @@ pub struct Bus {
     /// broker.
     pub backends: crate::store::routing::Backends,
     pub tool_router: ToolRouter<Self>,
+    seen: refresh::CatalogueSeen,
 }
 
 impl Bus {
@@ -90,6 +92,7 @@ impl Bus {
             hub,
             backends,
             tool_router,
+            seen: Default::default(),
         }
     }
 }
@@ -310,8 +313,24 @@ impl Bus {
 }
 
 impl ServerHandler for Bus {
+    fn accepted_subscription_filter(
+        &self,
+        requested: &rmcp::model::SubscriptionFilter,
+    ) -> Option<rmcp::model::SubscriptionFilter> {
+        refresh::filter(requested)
+    }
+
+    async fn listen(&self, context: rmcp::service::SubscriptionContext) -> Result<(), ErrorData> {
+        self.listen_catalogue(context).await
+    }
+
     fn get_info(&self) -> ServerConfig {
-        let mut info = ServerConfig::new(ServerCapabilities::builder().enable_tools().build());
+        let mut info = ServerConfig::new(
+            ServerCapabilities::builder()
+                .enable_tools()
+                .enable_tool_list_changed()
+                .build(),
+        );
         info.instructions = Some(INSTRUCTIONS.trim().to_string());
         // The handshake names the real server, not the framework: rmcp's
         // default (`rmcp 3.x`) told an upgrading operator nothing. With the
@@ -337,6 +356,7 @@ impl ServerHandler for Bus {
         _request: Option<rmcp::model::PaginatedRequestParams>,
         context: RequestContext<rmcp::RoleServer>,
     ) -> Result<rmcp::model::ListToolsResult, ErrorData> {
+        self.seen.listed(&context);
         let all = self.tool_router.list_all();
         let enabled = match auth_of(&context) {
             Ok(auth) => store::conversations::capability_enabled(&self.db, &auth)
@@ -366,6 +386,7 @@ impl ServerHandler for Bus {
         request: rmcp::model::CallToolRequestParams,
         context: RequestContext<rmcp::RoleServer>,
     ) -> Result<rmcp::model::CallToolResponse, ErrorData> {
+        self.seen.hint(&context).await;
         self.tool_router
             .call(rmcp::handler::server::tool::ToolCallContext::new(
                 self, request, context,

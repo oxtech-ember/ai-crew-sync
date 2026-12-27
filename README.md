@@ -1104,6 +1104,9 @@ or `read_messages(all_sessions=true)`. Keep secrets out of messages.
 `wait_for_updates(scope="inbox", kinds=["message"])` waits until an event
 or timeout. Waking an idle chat requires support from the client.
 
+For clients that cache descriptions, see
+[Refresh tool descriptions in an open chat](docs/mcp-oauth.md#refresh-tool-descriptions-in-an-open-chat).
+
 #### Check the session label
 
 Check `whoami` in two chats. Expect the same `agent_id` and different non-null

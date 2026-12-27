@@ -528,6 +528,7 @@ impl Drop for ToolTurn {
 
 #[derive(Clone)]
 pub struct Proxy {
+    catalogue_changed: tokio::sync::watch::Sender<()>,
     state: Arc<RwLock<State>>,
     in_flight: Arc<AtomicUsize>,
     /// The model's turn as this proxy has seen it, and a ping for the
@@ -1394,6 +1395,7 @@ impl Proxy {
         let deferred = pending.is_some();
 
         let proxy = Self {
+            catalogue_changed: tokio::sync::watch::channel(()).0,
             state: Arc::new(RwLock::new(State {
                 connected: None,
                 disconnected_reason: deferred.then(|| {
@@ -3004,6 +3006,44 @@ fn tool_error(msg: String) -> CallToolResult {
     CallToolResult::error(vec![rmcp::model::ContentBlock::text(msg)])
 }
 
+impl Proxy {
+    // The upstream HTTP service may restart while the local stdio chat stays
+    // open. Compare full definitions, including help and schemas, on one
+    // timer per proxy. Never install results from an old profile.
+    async fn watch_catalogue(&self) {
+        loop {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            let Some(remote) = self
+                .state
+                .read()
+                .await
+                .connected
+                .as_ref()
+                .map(|c| c.remote.clone())
+            else {
+                continue;
+            };
+            let Ok(Ok(mut fresh)) =
+                tokio::time::timeout(Duration::from_secs(15), remote.list_all_tools()).await
+            else {
+                continue;
+            };
+            let mut state = self.state.write().await;
+            if let Some(c) = &mut state.connected
+                && Arc::ptr_eq(&c.remote, &remote)
+            {
+                fresh.sort_by(|a, b| a.name.cmp(&b.name));
+                let mut old = c.tools.iter().collect::<Vec<_>>();
+                old.sort_by(|a, b| a.name.cmp(&b.name));
+                if !old.into_iter().eq(fresh.iter()) {
+                    c.tools = fresh;
+                    self.catalogue_changed.send_replace(());
+                }
+            }
+        }
+    }
+}
+
 impl ServerHandler for Proxy {
     async fn initialize(
         &self,
@@ -3066,6 +3106,15 @@ impl ServerHandler for Proxy {
     }
 
     async fn on_initialized(&self, context: rmcp::service::NotificationContext<RoleServer>) {
+        let mut changes = self.catalogue_changed.subscribe();
+        let peer = context.peer.clone();
+        tokio::spawn(async move {
+            while changes.changed().await.is_ok() {
+                if peer.notify_tool_list_changed().await.is_err() {
+                    break;
+                }
+            }
+        });
         // Held since `initialize` when the client advertised roots.
         let Some(gate) = self.roots_hold.lock().ok().and_then(|mut h| h.take()) else {
             return;
@@ -3075,6 +3124,26 @@ impl ServerHandler for Proxy {
             this.discover_roots(&context.peer).await;
             drop(gate);
         });
+    }
+
+    fn accepted_subscription_filter(
+        &self,
+        requested: &rmcp::model::SubscriptionFilter,
+    ) -> Option<rmcp::model::SubscriptionFilter> {
+        crate::tools::refresh::filter(requested)
+    }
+
+    async fn listen(&self, context: rmcp::service::SubscriptionContext) -> Result<(), ErrorData> {
+        let mut changes = self.catalogue_changed.subscribe();
+        loop {
+            tokio::select! {
+                _ = context.cancelled() => break,
+                result = changes.changed() => {
+                    if result.is_err() || context.sink().notify_tool_list_changed().await.is_err() { break; }
+                }
+            }
+        }
+        Ok(())
     }
 
     fn get_info(&self) -> ServerConfig {
@@ -3200,6 +3269,10 @@ pub async fn run(opts: ProxyOptions) -> anyhow::Result<()> {
     let ct = CancellationToken::new();
     let keepalive = tokio::spawn(proxy.clone().keepalive(ct.child_token()));
 
+    let watcher = {
+        let proxy = proxy.clone();
+        tokio::spawn(async move { proxy.watch_catalogue().await })
+    };
     let served = proxy.clone().serve(rmcp::transport::stdio()).await;
     // A host can close the pipe before the handshake completes, for example
     // right after `server/discover`, while the connect it started is still
@@ -3215,6 +3288,8 @@ pub async fn run(opts: ProxyOptions) -> anyhow::Result<()> {
     };
 
     ct.cancel();
+    watcher.abort();
+    let _ = watcher.await;
     let _ = keepalive.await;
     proxy.shutdown().await;
     served.context("MCP initialize over stdio failed")

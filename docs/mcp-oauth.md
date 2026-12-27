@@ -51,6 +51,34 @@ uses each tool call's metadata or an explicit label. It does not depend on the
 lifetime of an access token. A metadata label separates work inside an agent,
 without proving a registered window identity.
 
+## Refresh tool descriptions in an open chat
+
+The server advertises `tools.listChanged=true`. When a client receives
+`notifications/tools/list_changed`, it should fetch `tools/list` again and
+replace its cached definitions. The notification carries no chat content.
+A client decides when to use the new definitions. This does not update
+the instructions from the initial handshake or wake an idle model.
+
+- On HTTP with `initialize`, the next tool call from a named chat can carry
+  a refresh hint before the result. The client must accept `text/event-stream`.
+  The server sends the hint once if it has not seen a list request for
+  that chat. A new chat may get the same hint after a global list request.
+  Each server process remembers up to 8192 team, agent and session combinations.
+  Restarting the server or evicting an entry clears that memory.
+- On protocol `2026-07-28`, open `subscriptions/listen` with
+  `toolsListChanged=true`. Reopen the stream after a restart or closure.
+  The server can send an initial refresh hint and checks the team's optional
+  conversation tools every 30 seconds. Each stream lasts up to one hour.
+  A server accepts up to 256 concurrent catalogue subscriptions.
+- The updated local stdio proxy checks the upstream catalogue every minute.
+  When a tool, description or schema changes, it replaces its copy and
+  notifies the host. A failed check leaves the last successful copy in use.
+
+To verify a refresh, compare the description of `whoami` in the client with
+the description returned by a fresh `tools/list`. Running `whoami` alone
+only tests the tool. If the client ignores the hint, use its refresh or
+reconnect command. Some clients keep the old definitions for the whole chat.
+
 ## Inspect chat metadata
 
 Set `BUS_WHOAMI_DIAGNOSTICS=all` on the server and restart to enable diagnostics
