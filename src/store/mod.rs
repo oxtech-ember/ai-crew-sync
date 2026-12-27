@@ -181,6 +181,7 @@ pub async fn whoami(pool: &PgPool, auth: &AuthCtx) -> BusResult<WhoAmI> {
     let session_identity = sessions::identity(pool, auth).await?;
 
     Ok(WhoAmI {
+        diagnostics: None,
         agent: auth.agent_name.clone(),
         agent_id: auth.agent_id.to_string(),
         team: auth.team_slug.clone(),

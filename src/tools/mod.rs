@@ -1,5 +1,6 @@
 pub mod attachments;
 pub mod conversations;
+mod diagnostics;
 pub mod events;
 pub mod locks;
 pub mod messaging;
@@ -181,6 +182,7 @@ impl Bus {
     ) -> Result<Json<WhoAmI>, ErrorData> {
         let (auth, source) = request_identity(&ctx)?;
         let mut me = store::whoami(&self.db, &auth).await?;
+        me.diagnostics = diagnostics::inventory(&ctx, &auth);
         me.session_source = Some(source);
         me.thread_id_present = Some(ctx.meta.0.0.contains_key("threadId"));
         Ok(Json(me))

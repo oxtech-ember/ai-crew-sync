@@ -51,8 +51,9 @@ def initialize(token):
     assert b'"serverInfo"' in result
 
 
-def whoami(token, metadata, label=None):
+def whoami(token, metadata, label=None, extra_headers=None):
     headers = {"Accept": "application/json, text/event-stream", "Authorization": "Bearer " + token}
+    headers.update(extra_headers or {})
     if label:
         headers["X-Crew-Session"] = label
     _, raw = call("/mcp", 200, obj={
@@ -65,6 +66,28 @@ def whoami(token, metadata, label=None):
         reply = next(json.loads(line[5:]) for line in raw.splitlines()
                      if line.startswith(b"data:") and b'"result"' in line)
     return reply["result"]["structuredContent"]
+
+
+def check_diagnostics(token):
+    marker = secrets.token_hex(16)
+    info = whoami(token, {"example/chat_id": marker, "nested": {"private": marker}},
+                  extra_headers={"X-Example-Chat": marker})
+    if len(sys.argv) < 6:
+        return
+    assert sys.argv[5] in ("on", "off")
+    if sys.argv[5] == "off":
+        assert "diagnostics" not in info
+        return
+    diag = info["diagnostics"]
+    assert set(diag) == {"meta_keys", "header_names", "omitted"}
+    assert {"example/chat_id", "nested"} <= set(diag["meta_keys"])
+    assert "x-example-chat" in diag["header_names"]
+    assert not diag["omitted"]
+    assert all(v not in json.dumps(info) for v in (marker, token, '"private"'))
+    # A different call must not inherit names from the previous request.
+    again = whoami(token, {})["diagnostics"]
+    assert "x-example-chat" not in again["header_names"]
+    assert "example/chat_id" not in again["meta_keys"]
 
 
 def chat_sessions(token):
@@ -90,6 +113,7 @@ assert info["issuer"] == issuer and info["code_challenge_methods_supported"] == 
 headers, _ = call("/mcp", 401, obj={})
 assert 'resource_metadata="' + issuer + '/.well-known/oauth-protected-resource/mcp"' in headers["WWW-Authenticate"]
 initialize(agent)
+check_diagnostics(agent)
 method = sys.argv[3] if len(sys.argv) > 3 else "none"
 registered = json.loads(call("/oauth/register", 201, obj={
     "redirect_uris": [callback], "token_endpoint_auth_method": method,
@@ -125,6 +149,7 @@ data = dict(auth, grant_type="authorization_code", resource=resource,
             redirect_uri=callback, code=params["code"][0], code_verifier=verifier)
 grant = json.loads(call("/oauth/token", 200, form=data, headers=extra)[1])
 initialize(grant["access_token"])
+check_diagnostics(grant["access_token"])
 chat = chat_sessions(grant["access_token"])
 renewed = json.loads(call("/oauth/token", 200, form=dict(auth, grant_type="refresh_token",
                      refresh_token=grant["refresh_token"], resource=resource), headers=extra)[1])

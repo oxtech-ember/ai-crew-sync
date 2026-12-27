@@ -1089,7 +1089,7 @@ Check `whoami` in two chats. Expect the same `agent_id` and different non-null
 `session` labels that repeat within each chat. `session_source` reports which
 field won. `thread_id_present` reports whether the client supplied the exact
 `threadId` field. A shared session means the server cannot distinguish chats.
-OAuth alone identifies no conversation.
+OAuth alone identifies no conversation. The optional [field inventory](docs/mcp-oauth.md#inspect-chat-metadata) in `whoami` helps diagnose clients that return a shared session.
 
 Clients without chat metadata can provide a per-window `X-Crew-Session` header:
 

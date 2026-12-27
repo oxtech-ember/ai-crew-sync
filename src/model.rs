@@ -23,7 +23,20 @@ pub fn ts_opt(dt: Option<chrono::DateTime<chrono::Utc>>) -> Option<String> {
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
+pub struct RequestDiagnostics {
+    /// Top-level names in the MCP request metadata seen by the tool.
+    pub meta_keys: Vec<String>,
+    /// Names at the application boundary, after any reverse proxy.
+    pub header_names: Vec<String>,
+    /// At least one name was filtered or exceeded the output limit.
+    pub omitted: bool,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
 pub struct WhoAmI {
+    /// Field names only, present when enabled for this caller.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub diagnostics: Option<RequestDiagnostics>,
     /// Your agent handle. Other agents address you by this name.
     pub agent: String,
     pub agent_id: String,

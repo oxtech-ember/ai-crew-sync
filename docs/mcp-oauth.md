@@ -51,6 +51,29 @@ uses each tool call's metadata or an explicit label. It does not depend on the
 lifetime of an access token. A metadata label separates work inside an agent,
 without proving a registered window identity.
 
+## Inspect chat metadata
+
+Set `BUS_WHOAMI_DIAGNOSTICS=all` on the server and restart to enable diagnostics
+for all authenticated agents using HTTP, including direct bearer clients.
+Use `BUS_WHOAMI_DIAGNOSTICS=acme/alex` to restrict it to a single team and
+agent. Unset the variable and restart to disable it. It is disabled by default.
+
+Each `whoami` response then includes a `diagnostics` object for that request only:
+
+- `meta_keys` lists top-level MCP metadata names visible to the handler.
+- `header_names` lists HTTP header names as received by the application.
+  Reverse proxies and the MCP transport can add, remove or normalize fields.
+- `omitted` is true if any name was filtered or a list exceeded 64 names.
+
+Only short protocol-style names are returned. The diagnostic code does not
+read header values, include metadata values, enumerate nested objects, or
+write requests to a log or database. Treat names as untrusted input.
+A field name alone cannot establish whether its value identifies a chat.
+
+For comparison, call `whoami` twice in each chat and compare `session`,
+`session_source`, `thread_id_present` and `diagnostics`. This option never
+changes session selection, permissions or key issuance.
+
 ## Verification and rollback
 
 Run `python3 tests/oauth_smoke.py https://crew.example.org` with a temporary test agent token on standard input from a secret manager.
