@@ -12,6 +12,8 @@ origin = urlsplit(issuer)
 resource = issuer + "/mcp"
 client_name = sys.argv[4] if len(sys.argv) > 4 else "ChatGPT"
 callback = {"ChatGPT": "https://chatgpt.com/connector_platform_oauth_redirect",
+            "Example": "https://tools.example.org/finish?tenant=example",
+            "Grok": "https://grok.com/connectors-oauth-exchange-code/",
             "Claude": "https://claude.ai/api/mcp/auth_callback"}[client_name]
 port = int(sys.argv[2]) if len(sys.argv) > 2 else None
 agent = sys.stdin.read().strip()
@@ -91,6 +93,11 @@ def whoami(token, metadata, label=None, extra_headers=None):
 
 
 def check_refresh(token):
+    # Exercise the shared fallback without guessing a Grok chat identifier.
+    if client_name in ("Example", "Grok"):
+        check_tool_help(token)
+        assert whoami(token, {})["session_source"] == "shared"
+        return
     key = "com.anthropic/session" if client_name == "Claude" else "openai/session"
     for chat in ("fresh-a", "fresh-b"):
         for expected in (1, 0):
@@ -169,10 +176,16 @@ assert 'resource_metadata="' + issuer + '/.well-known/oauth-protected-resource/m
 initialize(agent)
 check_diagnostics(agent)
 method = sys.argv[3] if len(sys.argv) > 3 else "none"
+if client_name in ("Example", "Grok"):
+    rejected = call("/oauth/register", 400, obj={
+        "redirect_uris": [callback, callback + "#fragment"], "token_endpoint_auth_method": method
+    })[1]
+    assert json.loads(rejected)["error"] == "invalid_redirect_uri"
 registered = json.loads(call("/oauth/register", 201, obj={
-    "redirect_uris": [callback], "token_endpoint_auth_method": method,
+    "client_name": "Unverified app name", "redirect_uris": [callback], "token_endpoint_auth_method": method,
     "grant_types": ["authorization_code", "refresh_token"], "response_types": ["code"]
 })[1])
+assert registered["redirect_uris"] == [callback]
 cid = registered["client_id"]
 auth = {"client_id": cid}
 extra = {}
@@ -187,20 +200,26 @@ challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest())
 state = secrets.token_urlsafe(32)
 query = dict(client_id=cid, response_type="code", redirect_uri=callback, state=state,
              resource=resource, scope="mcp", code_challenge=challenge, code_challenge_method="S256")
+mismatch = dict(query, redirect_uri=callback + "other")
+assert json.loads(call("/oauth/authorize?" + urlencode(mismatch), 400)[1])["error"] == "invalid_client"
 headers, page = call("/oauth/authorize?" + urlencode(query), 200)
 # The browser needs the actual origin for the consent form POST.
 assert headers.get_all("Referrer-Policy") == ["strict-origin"]
 cookie = headers["Set-Cookie"].split(";")[0]
 nonce = cookie.split("=", 1)[1]
-assert ("Connect " + client_name + "?").encode() in page
+assert b"Unverified app name" not in page
+assert ("<strong>https://" + urlsplit(callback).netloc + "</strong>").encode() in page
+assert ("<code>" + callback + "</code>").encode() in page
 assert nonce.encode() in page and "Secure" in headers["Set-Cookie"]
 location = call("/oauth/authorize", 303, form={"nonce": nonce, "token": agent},
                 headers={"Origin": issuer, "Cookie": cookie})[0]["Location"]
-assert location.split("?")[0] == callback
+assert location.startswith(callback + ("&" if "?" in callback else "?"))
 params = parse_qs(urlsplit(location).query)
 assert params["state"] == [state] and params["iss"] == [issuer]
 data = dict(auth, grant_type="authorization_code", resource=resource,
             redirect_uri=callback, code=params["code"][0], code_verifier=verifier)
+wrong = dict(data, redirect_uri=callback + "other")
+assert json.loads(call("/oauth/token", 400, form=wrong, headers=extra)[1])["error"] == "invalid_grant"
 grant = json.loads(call("/oauth/token", 200, form=data, headers=extra)[1])
 initialize(grant["access_token"])
 check_refresh(grant["access_token"])

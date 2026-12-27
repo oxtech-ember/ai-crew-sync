@@ -1,4 +1,4 @@
-//! Optional single-resource OAuth provider. ChatGPT and Claude web callbacks only.
+//! Optional single-resource OAuth provider. Clients register their exact redirect URIs.
 use crate::{
     auth::{self, AuthCtx, AuthError},
     ratelimit::RateLimiter,
@@ -27,8 +27,7 @@ use uuid::Uuid;
 
 const META: &str = "/.well-known/oauth-protected-resource/mcp";
 const SCOPE: &str = "mcp";
-const CLAUDE_CALLBACK: &str = "https://claude.ai/api/mcp/auth_callback";
-const CALLBACK: &str = "https://chatgpt.com/connector_platform_oauth_redirect";
+
 fn issuer() -> Option<&'static str> {
     static ISSUER: OnceLock<Option<String>> = OnceLock::new();
     ISSUER
@@ -58,18 +57,50 @@ fn hash(s: &str) -> Vec<u8> {
 fn secret() -> String {
     URL_SAFE_NO_PAD.encode(rand::random::<[u8; 32]>())
 }
-fn callback(uri: &str) -> bool {
-    uri == CLAUDE_CALLBACK
-        || uri == CALLBACK
-        || uri
-            .strip_prefix("https://chatgpt.com/connector/oauth/")
-            .is_some_and(|id| {
-                (1..=160).contains(&id.len())
-                    && id
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-            })
+// Registration is open. The user approves the destination, so show the
+// actual URL and never trust a display name supplied by a client. The DB
+// checks the original string exactly at authorization and code exchange.
+fn callback(uri: &str) -> Option<url::Url> {
+    if uri.contains(|c: char| c.is_control() || c.is_whitespace() || c == '\\') {
+        return None;
+    }
+    let authority = uri.split_once("://")?.1.split(['/', '?', '#']).next()?;
+    let dest = url::Url::parse(uri).ok()?;
+    if authority.is_empty()
+        || authority.contains('@')
+        || dest.fragment().is_some()
+        || dest
+            .query_pairs()
+            .any(|(key, _)| matches!(key.as_ref(), "code" | "state" | "iss" | "error"))
+    {
+        return None;
+    }
+    let host = dest.host()?;
+    let loopback = match host {
+        url::Host::Ipv4(ip) => ip.is_loopback(),
+        url::Host::Ipv6(ip) => ip.is_loopback(),
+        _ => false,
+    };
+    match dest.scheme() {
+        "https" => Some(dest),
+        "http" if loopback => Some(dest),
+        _ => None,
+    }
 }
+
+fn consent_page(dest: &url::Url, nonce: &str) -> String {
+    // Insert untrusted text last so it cannot expand a template placeholder.
+    let escape = |s: &str| {
+        s.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+    };
+    include_str!("consent.html")
+        .replace("{{nonce}}", nonce)
+        .replace("{{origin}}", &escape(&dest.origin().ascii_serialization()))
+        .replace("{{destination}}", &escape(dest.as_str()))
+}
+
 fn err(code: &str) -> Response {
     (StatusCode::BAD_REQUEST, Json(json!({"error":code}))).into_response()
 }
@@ -110,6 +141,9 @@ pub fn routes(db: PgPool) -> Router<PgPool> {
         .route("/oauth/revoke", post(revoke))
         .layer(DefaultBodyLimit::max(16384))
         .layer(axum::middleware::map_response(|mut response: Response| async move {
+            // The outer span records only method and path. Never log OAuth
+            // query strings, request bodies, response headers or credentials.
+            tracing::info!(status = response.status().as_u16(), "OAuth response");
             let h = response.headers_mut();
             h.insert(header::CACHE_CONTROL,header::HeaderValue::from_static("no-store"));
             h.entry(header::REFERRER_POLICY).or_insert(header::HeaderValue::from_static("no-referrer"));
@@ -144,7 +178,9 @@ async fn register(State(s): State<Provider>, Json(r): Json<Registration>) -> Rep
     if s.limit.check("registration").is_err() {
         return Ok(StatusCode::TOO_MANY_REQUESTS.into_response());
     }
-    if !(1..=4).contains(&r.redirect_uris.len()) || !r.redirect_uris.iter().all(|v| callback(v)) {
+    if !(1..=4).contains(&r.redirect_uris.len())
+        || !r.redirect_uris.iter().all(|v| callback(v).is_some())
+    {
         return Err(err("invalid_redirect_uri"));
     }
     let method = r.token_endpoint_auth_method.as_deref().unwrap_or("none");
@@ -199,10 +235,10 @@ async fn allow(State(s): State<Provider>, Query(a): Query<Authorize>) -> Reply {
         || !URL_SAFE_NO_PAD
             .decode(&a.code_challenge)
             .is_ok_and(|v| v.len() == 32)
-        || !callback(&a.redirect_uri)
     {
         return Err(err("invalid_request"));
     }
+    let destination = callback(&a.redirect_uri).ok_or_else(|| err("invalid_request"))?;
     let registered = sqlx::query_scalar::<_, bool>(
         "SELECT EXISTS(SELECT 1 FROM mcp_oauth_clients WHERE id=$1 AND $2=ANY(redirects))",
     )
@@ -220,11 +256,6 @@ async fn allow(State(s): State<Provider>, Query(a): Query<Authorize>) -> Reply {
     if q.len() >= 1024 {
         return Ok(StatusCode::TOO_MANY_REQUESTS.into_response());
     }
-    let client_name = if a.redirect_uri == CLAUDE_CALLBACK {
-        "Claude"
-    } else {
-        "ChatGPT"
-    };
     q.insert(nonce.clone(), (Instant::now(), a));
     let cookie = format!(
         "__Host-crew_consent={nonce}; Path=/; Max-Age=300; Secure; HttpOnly; SameSite=Strict"
@@ -236,11 +267,7 @@ async fn allow(State(s): State<Provider>, Query(a): Query<Authorize>) -> Reply {
             // origin for CSRF validation without exposing the query string.
             (header::REFERRER_POLICY, "strict-origin".to_owned()),
         ],
-        Html(
-            include_str!("consent.html")
-                .replace("{{client}}", client_name)
-                .replace("{{nonce}}", &nonce),
-        ),
+        Html(consent_page(&destination, &nonce)),
     )
         .into_response())
 }
@@ -468,13 +495,37 @@ mod tests {
     use super::*;
     #[test]
     fn callbacks() {
-        assert!(callback(CALLBACK));
-        assert!(callback(CLAUDE_CALLBACK));
-        assert!(callback("https://chatgpt.com/connector/oauth/example-id"));
-        assert!(!callback(
-            "https://example.org/connector_platform_oauth_redirect"
-        ));
-        assert!(!callback("https://chatgpt.com/connector/oauth/id/more"));
+        for uri in [
+            "https://tools.example.org/oauth/finish?tenant=a",
+            "https://grok.com/connectors-oauth-exchange-code/",
+            "https://chatgpt.com/connector/oauth/example-id",
+            "https://claude.ai/api/mcp/auth_callback",
+            "http://127.0.0.1:4321/callback",
+            "http://[::1]:4321/callback",
+        ] {
+            assert!(callback(uri).is_some(), "{uri}");
+        }
+        for uri in [
+            "/redirect",
+            "https:///callback",
+            "https://user@example.org/callback",
+            "https://example.org/callback#fragment",
+            "https://example.org/callback?state=duplicate",
+            "https://example.org/callback?%63ode=duplicate",
+            "https://example.org/invalid path",
+            "http://example.org/callback",
+            "file:///tmp/local",
+        ] {
+            assert!(callback(uri).is_none(), "{uri}");
+        }
+    }
+    #[test]
+    fn consent_shows_the_actual_destination() {
+        let dest = callback("https://app.example.org:8443/cb?a=1&b={{nonce}}").unwrap();
+        let page = consent_page(&dest, "example");
+        assert!(page.contains("https://app.example.org:8443</strong>"));
+        assert!(page.contains("/cb?a=1&amp;b={{nonce}}"));
+        assert_eq!(page.matches("value=\"example\"").count(), 1);
     }
     #[test]
     fn verifier_format() {
