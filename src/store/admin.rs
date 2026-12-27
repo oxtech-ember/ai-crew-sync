@@ -116,11 +116,8 @@ pub struct AdminRow {
     pub revoked: bool,
 }
 
-/// Active tokens one agent may hold. A ceiling on what a leaked or looping
-/// administrative credential can mint, and a nudge to revoke what is no
-/// longer used: one token per repository is the intended shape, not one per
-/// session start.
-pub const MAX_ACTIVE_TOKENS_PER_AGENT: i64 = 100;
+/// Mirrors the partial unique index in migration 0025.
+pub const MAX_ACTIVE_TOKENS_PER_AGENT: i64 = 1;
 
 /// Longest name, slug or label accepted. These are identifiers people type,
 /// not documents.
@@ -539,16 +536,27 @@ pub async fn issue_token(
     agent: &str,
     label: Option<String>,
 ) -> BusResult<IssuedToken> {
+    issue_or_replace(pool, actor, team_id, agent, label, None).await
+}
+
+/// Compare the key shown to the administrator under the agent lock. A stale
+/// confirmation must never revoke a newer key or create a key after revocation.
+pub(crate) async fn issue_or_replace(
+    pool: &PgPool,
+    actor: Actor,
+    team_id: Uuid,
+    agent: &str,
+    label: Option<String>,
+    expected: Option<Uuid>,
+) -> BusResult<IssuedToken> {
     let agent = agent.trim().to_lowercase();
     let label = check_label(label)?;
     let mut tx = pool.begin().await?;
-    // The agent row is locked for the rest of the transaction, so the
-    // active-token count below cannot be raced past the cap by a concurrent
-    // issue for the same agent.
+    // Serialize issuance, rotation and revocation on the same agent row.
     let row: Option<(Uuid, String, bool)> = sqlx::query_as(
         "SELECT a.id, t.slug, (a.disabled_at IS NOT NULL)
          FROM agents a JOIN teams t ON t.id = a.team_id
-         WHERE a.team_id = $1 AND a.name = $2 FOR UPDATE OF a",
+         WHERE a.team_id = $1 AND a.name = $2 FOR NO KEY UPDATE OF a",
     )
     .bind(team_id)
     .bind(&agent)
@@ -564,17 +572,20 @@ pub async fn issue_token(
             "agent '{agent}' is disabled; re-create it to enable it before issuing a token"
         )));
     }
-    let (active,): (i64,) = sqlx::query_as(
-        "SELECT count(*) FROM api_tokens WHERE agent_id = $1 AND revoked_at IS NULL",
-    )
-    .bind(agent_id)
-    .fetch_one(&mut *tx)
-    .await?;
-    if active >= MAX_ACTIVE_TOKENS_PER_AGENT {
-        return Err(BusError::conflict(format!(
-            "agent '{agent}' already has {active} active tokens; the limit is \
-             {MAX_ACTIVE_TOKENS_PER_AGENT}. Revoke the ones no longer in use first"
-        )));
+    let active: Option<Uuid> =
+        sqlx::query_scalar("SELECT id FROM api_tokens WHERE agent_id = $1 AND revoked_at IS NULL")
+            .bind(agent_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if active != expected {
+        return Err(BusError::conflict(if expected.is_some() {
+            "The active key changed. Refresh before replacing it."
+        } else {
+            "An agent may have only one key. Revoke it first or replace it in the panel."
+        }));
+    }
+    if let Some(id) = expected {
+        revoke_locked(&mut tx, actor, Some(team_id), id).await?;
     }
 
     let (_, issued_by) = actor.columns();
@@ -681,6 +692,18 @@ pub async fn revoke_token(
     .bind(team_id)
     .execute(&mut *tx)
     .await?;
+    revoke_locked(&mut tx, actor, team_id, id).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+// The caller holds the agent lock until revocation and any replacement commit.
+async fn revoke_locked(
+    tx: &mut sqlx::PgConnection,
+    actor: Actor,
+    team_id: Option<Uuid>,
+    id: Uuid,
+) -> BusResult<()> {
     let revoked: Option<(Uuid, String, String)> = sqlx::query_as(
         "UPDATE api_tokens t SET revoked_at = now()
          FROM agents a
@@ -708,7 +731,7 @@ pub async fn revoke_token(
             .fetch_all(&mut *tx)
             .await?;
             audit(
-                &mut tx,
+                &mut *tx,
                 actor,
                 "token.revoke",
                 Some(owner_team),
@@ -735,7 +758,6 @@ pub async fn revoke_token(
             }
         }
     }
-    tx.commit().await?;
     Ok(())
 }
 

@@ -1,14 +1,16 @@
 # Team administration
 
 One team user can own several agents. Each agent is a separate MCP identity
-and can have multiple independently revocable keys. User records track ownership
+with at most one active key, shared by its sessions. User records track ownership
 inside a shared team. They do not partition team data, create personal logins
 or change the identity used in messages and task assignments.
 
 ## Enable the panel
 
-1. Apply migration 0024 with `ai-crew-sync migrate`. Existing agents, keys and
-   OAuth grants are preserved. Existing agents start without an owner.
+1. Apply migrations through 0025 with `ai-crew-sync migrate`. If any agent has
+   multiple unrevoked keys, migration stops without choosing one. Use the old
+   release to list keys and explicitly revoke the surplus keys first. A single
+   existing key and its OAuth grants survive the upgrade.
 2. Set `BUS_PANEL_ORIGIN=https://crew.example.org` on the server, using your
    exact public HTTPS origin without a trailing slash. Restart the service.
    The panel is disabled when the variable is absent.
@@ -35,10 +37,15 @@ one-hour session. Sign out with **Выйти** on a shared machine.
 1. Choose **Добавить пользователя**, enter a display name and unique handle.
 2. Select the user. **Добавить агента** creates an agent without a key.
    **Привязать агента** links an existing unassigned agent without changing keys.
-3. Choose **Выдать ключ** and enter a client label. Copy the key before closing
+3. Choose **Выдать ключ**. Copy the key before closing
    the dialog and deliver it through a secure channel. Use a different agent
    for each identity that needs distinct presence, locks or task ownership.
-4. **Отозвать** revokes a single key and its associated OAuth access.
+4. **Перевыпустить ключ** replaces the key in one transaction after confirmation.
+   The old key, its registered sessions and associated OAuth access stop working.
+   Copy the new key immediately and reconnect all clients belonging to this agent.
+   Stale confirmations fail without modifying the current key. CLI and API issuance
+   refuse a second key. For atomic replacement use the panel.
+5. **Отозвать** revokes the key without issuing a replacement.
    **Отключить** blocks the whole agent. Re-enabling with
    `admin agent add` restores access for unrevoked keys.
 

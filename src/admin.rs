@@ -586,7 +586,9 @@ pub async fn agent_add(
     let agent = store::create_agent(pool, Actor::Cli, tid, name, display_name).await?;
     println!("agent '{}' ready in team '{team}'", agent.name);
 
-    if issue_token {
+    if issue_token && agent.active_tokens > 0 {
+        println!("Existing key preserved. Use the panel to replace it.");
+    } else if issue_token {
         token_issue(pool, team, &agent.name, None).await?;
     }
     Ok(())

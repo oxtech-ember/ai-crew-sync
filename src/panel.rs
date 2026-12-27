@@ -162,14 +162,36 @@ async fn page(
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 enum Action {
-    Login { key: String },
+    Login {
+        key: String,
+    },
     Logout,
-    User { handle: String, name: String },
-    Agent { owner: Uuid, name: String },
-    Assign { owner: Uuid, name: String },
-    Issue { agent: String, label: String },
-    Revoke { id: Uuid },
-    Disable { agent: String },
+    User {
+        handle: String,
+        name: String,
+    },
+    Agent {
+        owner: Uuid,
+        name: String,
+    },
+    Assign {
+        owner: Uuid,
+        name: String,
+    },
+    Issue {
+        agent: String,
+        label: Option<String>,
+    },
+    Replace {
+        agent: String,
+        id: Uuid,
+    },
+    Revoke {
+        id: Uuid,
+    },
+    Disable {
+        agent: String,
+    },
 }
 fn cookie(raw: &str, seconds: u32) -> Response {
     let value = format!(
@@ -252,8 +274,14 @@ async fn update(
         Action::Assign { owner, name } => admin::panel_agent(pool, actor, team, owner, &name, true)
             .await
             .map_err(problem)?,
+        Action::Replace { agent, id } => {
+            let issued = admin::issue_or_replace(pool, actor, team, &agent, None, Some(id))
+                .await
+                .map_err(problem)?;
+            return Ok(Json(json!({"key":issued.token})).into_response());
+        }
         Action::Issue { agent, label } => {
-            let issued = admin::issue_token(pool, actor, team, &agent, Some(label))
+            let issued = admin::issue_token(pool, actor, team, &agent, label)
                 .await
                 .map_err(problem)?;
             return Ok(Json(json!({"key":issued.token})).into_response());

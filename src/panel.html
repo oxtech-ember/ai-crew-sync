@@ -561,7 +561,9 @@
               400: "Проверьте значения полей.",
               403: "Обновите страницу и войдите снова.",
               404: "Запись не найдена. Обновите страницу.",
-              409: "Это имя уже занято или агент уже привязан.",
+              409: ["issue", "replace"].includes(data?.op)
+                ? "Ключ или статус агента изменился. Обновите страницу."
+                : "Это имя уже занято или агент уже привязан.",
               429: "Слишком много попыток. Повторите позже.",
             }[res.status] ||
               "Не удалось выполнить операцию. Обновите страницу и проверьте результат.",
@@ -640,11 +642,13 @@
             make("div", "Добавьте агента для первого клиента, затем выдайте ему ключ.", "empty"),
           );
         for (const a of agents) {
-          const keys = model.keys.filter((k) => k.agent === a.name);
+          const k = model.keys.find((k) => k.agent === a.name);
           const tools = box("actions");
           if (!a.disabled)
             tools.append(
-              button("Выдать ключ", () => openForm("issue", u, a)),
+              k
+                ? button("Перевыпустить ключ", () => openForm("replace", u, a, k))
+                : button("Выдать ключ", () => openForm("issue", u, a)),
               button("Отключить", () => openForm("disable", u, a), "link danger"),
             );
           const card = box(
@@ -656,8 +660,8 @@
               tools,
             ),
           );
-          if (!keys.length) card.append(make("div", "Ключей пока нет", "empty"));
-          for (const k of keys) {
+          if (!k) card.append(make("div", "Ключ не выдан", "empty"));
+          else {
             const date = new Date(k.created_at).toLocaleDateString("ru-RU");
             const used = k.last_used_at
               ? new Date(k.last_used_at).toLocaleDateString("ru-RU")
@@ -667,7 +671,7 @@
                 "key",
                 box(
                   "text",
-                  make("strong", k.label || "Без названия"),
+                  make("strong", k.label || "Ключ агента"),
                   make("div", k.prefix + "…", "mono"),
                   make("small", "Выдан " + date + " · Последнее использование: " + used),
                 ),
@@ -729,10 +733,17 @@
           f.append(sel, make("small", "Существующие ключи и история сохранятся."));
           $("save").textContent = "Привязать";
         }
+        if (op === "replace") {
+          $("title").textContent = "Перевыпустить ключ для " + a.name + "?";
+          operation.agent = a.name;
+          operation.id = k.id;
+          f.append(make("p", "Старый ключ " + k.prefix + "… и связанные с ним сеансы и доступ OAuth перестанут работать. Подключите клиентов заново с новым ключом. Новый ключ будет показан один раз."));
+          $("save").className = "primary danger";
+          $("save").textContent = "Перевыпустить";
+        }
         if (op === "issue") {
           $("title").textContent = "Ключ для " + a.name;
           operation.agent = a.name;
-          field("Назначение", "label", "ChatGPT");
           f.append(
             make(
               "small",

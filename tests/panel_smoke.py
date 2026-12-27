@@ -1,4 +1,5 @@
 """Disposable loopback database only. Read a freshly enrolled panel key on stdin."""
+from concurrent.futures import ThreadPoolExecutor
 import http.client
 import json
 import sys
@@ -17,6 +18,9 @@ def request(data=None, status=200, path=None, **extra):
                     {**headers, **extra})
         res = con.getresponse()
         body = res.read()
+        if isinstance(status, tuple):
+            assert res.status in status, (path, res.status, status)
+            return res.status, json.loads(body) if res.status == 200 else None
         assert res.status == status, (path, res.status, status)
         if path == "/mcp":
             if status == 200:
@@ -55,18 +59,33 @@ for name in names:
     request(dict(op="agent", owner=uid, name=name))
 state = request()
 assert sorted(a["name"] for a in state["agents"] if a["owner"] == uid) == names
-issue = dict(op="issue", agent=names[0], label="primary")
+issue = dict(op="issue", agent=names[0])
 first = request(issue)["key"]
-second = request({**issue, "label": "secondary"})["key"]
 initialize(first)
-initialize(second)
+request(issue, 409)
 state = request()
 assert first not in json.dumps(state)
-kid = next(k["id"] for k in state["keys"] if k["label"] == "primary" and k["agent"] == names[0])
-request(dict(op="revoke", id=kid))
+kid = next(k["id"] for k in state["keys"] if k["agent"] == names[0])
+replace = dict(op="replace", agent=names[0], id=kid)
+request({**replace, "agent": names[1]}, 409)
+initialize(first)
+with ThreadPoolExecutor(max_workers=2) as pool:
+    attempts = list(pool.map(lambda _: request(replace, (200, 409)), range(2)))
+assert sorted(code for code, _ in attempts) == [200, 409]
+second = next(data["key"] for code, data in attempts if code == 200)
+assert second != first
 initialize(first, 401)
 initialize(second)
+request(replace, 409)
+initialize(second)
+keys = [k for k in request()["keys"] if k["agent"] == names[0]]
+assert len(keys) == 1 and keys[0]["id"] != kid
+request(dict(op="revoke", id=keys[0]["id"]))
+initialize(second, 401)
+request(replace, 409)
+third = request(issue)["key"]
+initialize(third)
 request(dict(op="disable", agent=names[0]))
 request(dict(op="logout"))
 request(status=401)
-print("Panel OK: ownership, multiple agents, key issuance, MCP, independent revocation, disable, logout")
+print("Panel OK: one key, rotation, stale confirmation, MCP, revocation, new issue, logout")

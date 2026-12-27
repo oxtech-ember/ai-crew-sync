@@ -5308,8 +5308,9 @@ async fn admin_cli_runs_the_remote_flow_end_to_end() {
     );
     let _ = client.cancel().await;
 
-    // Re-issuing for the same repo replaces the line and does NOT revoke the
-    // previous token.
+    // CLI issuance requires explicit revocation before replacing the saved line.
+    assert!(api.issue_token("roundcrew", "backend", None).await.is_err());
+    api.revoke_token("roundcrew", issued.id).await.unwrap();
     let second = api.issue_token("roundcrew", "backend", None).await.unwrap();
     admin_cli::finish_issue(
         &api,
@@ -5329,8 +5330,8 @@ async fn admin_cli_runs_the_remote_flow_end_to_end() {
     assert!(text.starts_with("# roundcrew tokens\n_base=acs_base_keep\n"));
     assert_eq!(
         mcp_status(&h.base, &issued.token).await,
-        200,
-        "the old token still works"
+        401,
+        "the previous token stays revoked"
     );
 
     // Verification failure: a token that authenticates as someone else is
@@ -5371,11 +5372,11 @@ async fn admin_cli_runs_the_remote_flow_end_to_end() {
     // that was never printed and never saved must not stay active.
     let unwritable = dir.join("blocked");
     std::fs::write(&unwritable, "not a directory").unwrap();
-    let doomed = api.issue_token("roundcrew", "backend", None).await.unwrap();
+    let doomed = api.issue_token("roundcrew", "web", None).await.unwrap();
     let err = admin_cli::finish_issue(
         &api,
         &doomed,
-        "backend",
+        "web",
         "roundcrew",
         Some(&SaveTarget {
             dir: unwritable.clone(),
@@ -5529,6 +5530,9 @@ async fn local_profiles_resolve_and_verify_against_the_bus() {
 
     // Explicit credentials still work exactly as before, and are not
     // checked against any profile.
+    store::revoke_token(&h.pool, Actor::Cli, None, hers.id)
+        .await
+        .unwrap();
     let fresh = store::issue_token(&h.pool, Actor::Cli, acme.id, "marta", None)
         .await
         .unwrap();
@@ -13273,17 +13277,8 @@ async fn a_revoked_token_takes_its_sessions_with_it() {
     let h = require_db!("t_revoked_parent");
     let token_a = seed_agent(&h.pool, "acme", "joaquin").await;
     enable_conversations(&h.pool, "acme").await;
-    // A second credential for the same agent: the replacement.
     let (agent_id,): (Uuid,) = sqlx::query_as("SELECT id FROM agents WHERE name = 'joaquin'")
         .fetch_one(&h.pool)
-        .await
-        .unwrap();
-    let token_b = generate_token();
-    sqlx::query("INSERT INTO api_tokens (agent_id, token_hash, prefix) VALUES ($1, $2, $3)")
-        .bind(agent_id)
-        .bind(hash_token(&token_b))
-        .bind(token_prefix(&token_b))
-        .execute(&h.pool)
         .await
         .unwrap();
     let (token_a_id,): (Uuid,) = sqlx::query_as("SELECT id FROM api_tokens WHERE token_hash = $1")
@@ -13314,10 +13309,9 @@ async fn a_revoked_token_takes_its_sessions_with_it() {
     )
     .await;
 
-    // While the window lives, the replacement token recovers nothing.
-    let b = connect(&h.base, &token_b).await;
+    // The parent cannot recover a live window.
     let err = call_expect_error(
-        &b,
+        &a,
         "recover_conversation_history",
         json!({"conversation_id": cid}),
     )
@@ -13329,6 +13323,12 @@ async fn a_revoked_token_takes_its_sessions_with_it() {
     store::revoke_token(&h.pool, Actor::Cli, None, token_a_id)
         .await
         .unwrap();
+    let team = team_id(&h.pool, "acme").await;
+    let token_b = store::issue_token(&h.pool, Actor::Cli, team, "joaquin", None)
+        .await
+        .unwrap()
+        .token;
+    let b = connect(&h.base, &token_b).await;
     let (detail,): (serde_json::Value,) = sqlx::query_as(
         "SELECT detail FROM admin_audit WHERE action = 'token.revoke' ORDER BY id DESC LIMIT 1",
     )
@@ -13450,6 +13450,14 @@ async fn a_revoked_token_takes_its_sessions_with_it() {
 
     // Revocation over the admin API, with a team-scoped credential, sweeps
     // the sessions the same way; another team's credential cannot reach it.
+    let token_b_id = sqlx::query_scalar::<_, Uuid>("SELECT id FROM api_tokens WHERE token_hash=$1")
+        .bind(hash_token(&token_b))
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+    store::revoke_token(&h.pool, Actor::Cli, None, token_b_id)
+        .await
+        .unwrap();
     let token_c = generate_token();
     let (token_c_id,): (Uuid,) = sqlx::query_as(
         "INSERT INTO api_tokens (agent_id, token_hash, prefix) VALUES ($1, $2, $3) RETURNING id",

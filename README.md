@@ -333,12 +333,12 @@ local operator commands, which need `DATABASE_URL` and no credential:
 
 ```bash
 ai-crew-sync team create --slug acme --name "Acme Squad"
-ai-crew-sync agent add --team acme --name joaquin     # always mints a token and prints it once
+ai-crew-sync agent add --team acme --name joaquin     # prints a token once if no active key exists
 ai-crew-sync agent add --team acme --name marta
 ```
 
 Later management: `team list`, `agent list`, `agent disable` (running `agent
-add` again re-enables a disabled agent, with a new token), `token issue`,
+add` again re-enables a disabled agent and preserves any unrevoked key), `token issue`,
 `token list`, `token revoke`. All of them except `agent disable` also exist
 remotely as `admin team|agent|token …`. Every command is listed in the
 [command-line reference](#command-line-reference).
@@ -1849,12 +1849,12 @@ Five words that are easy to conflate, and the bus treats very differently:
 | | What it is | Where it comes from |
 |---|---|---|
 | **agent** | An identity on the bus: who posts, claims, holds locks. One per coding tool per person (`joaquin`, `joaquin-codex`, `backend`). | `admin agent add` |
-| **token** | A credential that *is* one agent. Several tokens can belong to the same agent; revoking one leaves the others working. | `admin token issue` |
+| **token** | A credential that *is* one agent. One active key per agent. Use the [panel](docs/team-users.md) to replace it. | `admin token issue` |
 | **label** | A note on a token for humans (`"backend repo"`, `"dani laptop"`). Display only: it never decides who the token is. | `--label` |
 | **session label** | Which of an agent's windows *claims* to be calling, from the `X-Crew-Session` header. Partitions presence, claims and locks. Trusted for partitioning, never as proof. | `BUS_SESSION` / `--session` |
 | **authenticated session** | A credential derived from the agent token that *proves* which window is calling. Once a window is registered, a conversation seat it takes belongs to that credential: neither the parent agent token nor a sibling sending the same label can use it, even after the window is revoked or expired (`recover_conversation_history` is the audited path). A label that was never registered still gets a legacy seat that matches by label alone. | `ai-crew-sync mcp proxy` (or `register_session`) |
 
-One token per repository is the shape everything below assumes: the token
+Each agent has at most one active key across repositories. The token
 says *who*, the session says *where*. The label was enough while "where" only
 had to separate presence and claims; once one window can be addressed and
 held to a receipt that another must not be able to forge, it stopped being
@@ -1925,8 +1925,8 @@ ai-crew-sync admin token issue --team roundcrew --agent backend \
 spaces), plus `_base=` for the org root. `--save` replaces only the `backend=`
 line: every other line survives, `_base` included, the write is atomic and
 `0600`, a duplicate `backend=` left by a hand edit collapses into one, and the
-previous token for that entry is **not** revoked (revoke it yourself when the
-old window is gone). `--repo` is one safe word; the file path comes from the
+file update itself does not revoke credentials. Revoke the previous key
+before CLI issuance or replace it in the panel. `--repo` is one safe word; the file path comes from the
 team slug, never from the flag. The file is written on the machine that runs
 the command. To use it, add a local profile once per bus (`ai-crew-sync
 context profile add`, which reads this same file) and `ai-crew-sync context
@@ -1998,8 +1998,8 @@ issue, grant and revocation is audited with the credential that acted, and
 the only response that ever contains a secret is the one that mints it.
 
 Three ceilings: `/admin` runs at a tenth of `BUS_RATE_LIMIT_PER_MINUTE`, a
-request body is capped at 16 KiB, and an agent may hold at most 100 active
-tokens (revoke unused ones first).
+request body is capped at 16 KiB, and an agent may hold at most one active
+token. Duplicate issuance returns HTTP 409.
 
 ## Outgoing webhooks (bridge to humans)
 
