@@ -75,7 +75,7 @@ pub struct PostMessageArgs {
     /// ID of the original message. Set the destination separately.
     #[serde(default)]
     pub reply_to: Option<i64>,
-    /// Optional metadata. Set area to describe your scope. Set question=true only to request a reply.
+    /// Set project and area for subscribers. Set question=true only to request a reply.
     /// For a direct transfer use area and crew_handoff=offer. You remain responsible until the
     /// recipient replies with crew_handoff=accept. To refuse, reply with crew_handoff=decline
     /// and explain why in body. Use reply_to with the offer ID for either reply.
@@ -215,6 +215,19 @@ pub struct SearchMessagesArgs {
 
 #[tool_router(router = messaging_router, vis = "pub")]
 impl Bus {
+    #[tool(
+        description = "Follow new channel posts in this chat by project, area or both. Use list to see filters, unfollow to remove an exact filter, read to collect new posts from all filters. Repeat while more is true."
+    )]
+    async fn subscriptions(
+        &self,
+        ctx: RequestContext<rmcp::RoleServer>,
+        Parameters(args): Parameters<messaging::SubscriptionArgs>,
+    ) -> Result<Json<messaging::SubscriptionResult>, ErrorData> {
+        Ok(Json(
+            messaging::subscriptions(&self.db, &auth_of(&ctx)?, args).await?,
+        ))
+    }
+
     #[tool(description = "List team channels, their topics and message counts.")]
     async fn list_channels(
         &self,

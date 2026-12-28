@@ -973,3 +973,107 @@ mod tests {
         assert_eq!(cursor_scope_for("all", "", false), "all");
     }
 }
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SubscriptionAction {
+    List,
+    Follow,
+    Unfollow,
+    Read,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+pub struct SubscriptionArgs {
+    pub action: SubscriptionAction,
+    /// Match metadata.project, or the channel name when the post has no project.
+    #[serde(default)]
+    pub project: String,
+    /// Component name from metadata.area.
+    #[serde(default)]
+    pub area: String,
+}
+
+#[derive(serde::Serialize, schemars::JsonSchema)]
+pub struct SubscriptionResult {
+    filters: Vec<serde_json::Value>,
+    messages: Vec<MessageInfo>,
+    more: bool,
+}
+
+pub async fn subscriptions(
+    pool: &PgPool,
+    a: &AuthCtx,
+    args: SubscriptionArgs,
+) -> BusResult<SubscriptionResult> {
+    use SubscriptionAction::*;
+    if a.session.is_empty() {
+        return Err(BusError::invalid("Subscriptions need a named chat"));
+    }
+    let (project, area) = (args.project.trim(), args.area.trim());
+    let mut tx = pool.begin().await?;
+    super::sessions::guard(&mut tx, a).await?;
+    let mut rows: Vec<MessageRow> = Vec::new();
+    match args.action {
+        Follow | Unfollow => {
+            if (project.is_empty() && area.is_empty()) || project.len() > 256 || area.len() > 256 {
+                return Err(BusError::invalid(
+                    "Specify a project or area, up to 256 bytes each",
+                ));
+            }
+            let sql = if matches!(args.action, Follow) {
+                "INSERT INTO crew_subscriptions (agent_id,session,project,area,last_id)
+                 VALUES ($1,$2,$3,$4,(SELECT coalesce(max(id),0) FROM messages))
+                 ON CONFLICT DO NOTHING"
+            } else {
+                "DELETE FROM crew_subscriptions WHERE agent_id=$1 AND session=$2 AND project=$3 AND area=$4"
+            };
+            sqlx::query(sql)
+                .bind(a.agent_id)
+                .bind(&a.session)
+                .bind(project)
+                .bind(area)
+                .execute(&mut *tx)
+                .await?;
+        }
+        List | Read => {
+            if !project.is_empty() || !area.is_empty() {
+                return Err(BusError::invalid("Only follow and unfollow take filters"));
+            }
+        }
+    }
+    let filters = sqlx::query_scalar(
+        "SELECT jsonb_build_object('project',project,'area',area)
+        FROM crew_subscriptions WHERE agent_id=$1 AND session=$2 ORDER BY project,area FOR UPDATE",
+    )
+    .bind(a.agent_id)
+    .bind(&a.session)
+    .fetch_all(&mut *tx)
+    .await?;
+    let mut more = false;
+    if matches!(args.action, Read) {
+        rows=sqlx::query_as(AssertSqlSafe(format!("{MESSAGE_SELECT}
+            JOIN crew_updates u ON u.id=m.id WHERE u.agent_id=$1 AND u.session=$2 ORDER BY m.id LIMIT 21")))
+            .bind(a.agent_id).bind(&a.session).fetch_all(&mut *tx).await?;
+        more = rows.len() > 20;
+        rows.truncate(20);
+        if let Some(last) = rows.last() {
+            sqlx::query("UPDATE crew_subscriptions SET last_id=greatest(last_id,$3) WHERE agent_id=$1 AND session=$2")
+                .bind(a.agent_id).bind(&a.session).bind(last.id).execute(&mut *tx).await?;
+        }
+    }
+    tx.commit().await?;
+    Ok(SubscriptionResult {
+        filters,
+        messages: rows.into_iter().map(Into::into).collect(),
+        more,
+    })
+}
+
+pub async fn pending(pool: &PgPool, a: &AuthCtx) -> BusResult<(bool, bool)> {
+    Ok(sqlx::query_as("SELECT EXISTS(SELECT FROM messages m WHERE m.recipient_agent_id=$1
+        AND (m.recipient_session IS NULL OR m.recipient_session=$2)
+        AND m.id>coalesce((SELECT last_message_id FROM read_cursors WHERE agent_id=$1 AND scope=$3),0)),
+        EXISTS(SELECT FROM crew_updates WHERE agent_id=$1 AND session=$2)")
+        .bind(a.agent_id).bind(&a.session).bind(cursor_scope("inbox",&a.session)).fetch_one(pool).await?)
+}

@@ -11,6 +11,24 @@ The **Areas** tab shows the latest top-level notice per area and sending chat.
 A pending transfer takes priority. An area label does not lock a resource.
 Use consistent names for the same area.
 
+## Catch up in a chat
+
+Start or resume with `whoami`. For direct messages use `read_messages(scope="inbox")`.
+A named chat can follow new channel posts with
+`subscriptions(action="follow", project="SDK", area="ABI")`. Specify either
+filter or both. With both, the post must match both. Names are case sensitive.
+Use `metadata.project` (defaults to the channel name) and `metadata.area` when posting.
+
+When `subscription_updates` is true, call `subscriptions(action="read")` until
+`more` is false. Reading advances only this chat's subscriptions. Overlapping
+filters return a post once. Private messages and groups stay separate.
+Use `action="list"` to see filters or `action="unfollow"` with the original
+filter to stop following it.
+
+Active calls can include a short inbox or subscription hint. To wait once for
+either, use `wait_for_updates(scope="inbox", kinds=["message"], subscriptions=true)`.
+An idle client needs its own wake mechanism. These hints do not start a new turn.
+
 ## Help and responsibility
 
 Ask for help with `ask_agent` or set `metadata.question=true` on a direct

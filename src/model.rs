@@ -36,6 +36,9 @@ pub struct RequestDiagnostics {
 
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct WhoAmI {
+    /// New public posts matching this chat's filters.
+    #[serde(default)]
+    pub subscription_updates: bool,
     /// Human reminders, pending offers and unread declines for this chat.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub coordination: Vec<serde_json::Value>,
@@ -470,7 +473,7 @@ pub struct LockResult {
 
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct WaitEvent {
-    /// One of `message`, `task`, `lock`, `note`.
+    /// One of `message`, `subscription`, `task`, `lock`, `note`.
     pub kind: String,
     /// Human-readable one-liner of what happened.
     pub summary: String,

@@ -145,9 +145,9 @@ pub async fn whoami(pool: &PgPool, auth: &AuthCtx) -> BusResult<WhoAmI> {
     // yours has waiting is not this window's backlog.
     // One snapshot keeps wake counts and arrival marks consistent even when
     // a second message lands during the adapter's final settling read.
-    let (unread, newest): (i64, i64) = sqlx::query_as(
+    let (unread, newest, subscription_updates): (i64, i64, bool) = sqlx::query_as(
         r#"
-        SELECT count(*), coalesce(max(m.id), 0)
+        SELECT count(*), coalesce(max(m.id), 0), EXISTS(SELECT FROM crew_updates WHERE agent_id=$1 AND session=$2)
         FROM messages m
         LEFT JOIN read_cursors c
                ON c.agent_id = $1 AND c.scope = $3
@@ -181,6 +181,7 @@ pub async fn whoami(pool: &PgPool, auth: &AuthCtx) -> BusResult<WhoAmI> {
     let session_identity = sessions::identity(pool, auth).await?;
 
     Ok(WhoAmI {
+        subscription_updates,
         diagnostics: None,
         coordination: crate::coordination::notices(pool, auth).await?,
         agent: auth.agent_name.clone(),

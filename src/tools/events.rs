@@ -54,6 +54,9 @@ pub struct WaitArgs {
     /// tasks, locks and notes still wake you unless `kinds` leaves them out.
     #[serde(default)]
     pub scope: Option<String>,
+    /// Also wake for new posts matching this chat's subscriptions, even outside scope.
+    #[serde(default)]
+    pub subscriptions: bool,
 }
 
 async fn unread_dms(pool: &PgPool, auth: &AuthCtx) -> Result<i64, sqlx::Error> {
@@ -209,7 +212,9 @@ async fn describe(pool: &PgPool, event: &BusEvent) -> Option<WaitEvent> {
 }
 
 fn suggestion_for(events: &[WaitEvent], unread: i64, in_scope: i64, read_with: &str) -> String {
-    if events.iter().any(|e| e.kind == "message") || in_scope > 0 {
+    if events.iter().any(|e| e.kind == "subscription") {
+        "Fetch new posts with subscriptions(action=read).".into()
+    } else if events.iter().any(|e| e.kind == "message") || in_scope > 0 {
         format!("Call {read_with} to fetch the new messages.")
     } else if unread > 0 {
         "Call read_messages {\"scope\": \"inbox\"} to fetch your unread direct messages.".into()
@@ -326,7 +331,7 @@ impl Bus {
     #[tool(
         description = "Wait once for matching events or a timeout. For direct messages use \
                        scope=inbox and kinds=[\"message\"], then call read_messages with \
-                       scope=inbox. Waiting ends when this call returns."
+                       scope=inbox. Add subscriptions=true for followed posts. Waiting ends when this call returns."
     )]
     async fn wait_for_updates(
         &self,
@@ -381,6 +386,18 @@ impl Bus {
         // Subscribe before checking the database so nothing slips between the
         // check and the wait.
         let mut rx = self.hub.subscribe();
+        let followed = async || -> Result<Option<WaitEvent>, ErrorData> {
+            if args.subscriptions
+                && wants("message")
+                && messaging::pending(&self.db, &auth).await?.1
+            {
+                return Ok(Some(WaitEvent {
+                    kind: "subscription".into(),
+                    summary: "New posts in your subscriptions".into(),
+                }));
+            }
+            Ok(None)
+        };
 
         // Task, lock and note changes the caller has not seen: committed after
         // the snapshot it last read from, and visible now. The answer carries
@@ -394,6 +411,7 @@ impl Bus {
             }
         }
         push_overflow(&mut events, &first);
+        events.extend(followed().await?);
 
         // Same rule as the wake filter below: reporting a backlog the wait
         // would not have woken for is a lie the caller cannot act on.
@@ -441,11 +459,18 @@ impl Bus {
                 },
             };
 
-            if !event.visible_to(auth.team_id, auth.agent_id, &auth.session)
-                || !wants(event.kind())
-                || (event.kind() == "message" && !in_scope(&event, &scope, focus, &auth))
+            if !event.visible_to(auth.team_id, auth.agent_id, &auth.session) || !wants(event.kind())
             {
                 continue;
+            }
+            if event.kind() == "message" {
+                if let Some(update) = followed().await? {
+                    events.push(update);
+                    break;
+                }
+                if !in_scope(&event, &scope, focus, &auth) {
+                    continue;
+                }
             }
             if event.kind() != "message" {
                 // A notification is only a hint: it may be for a change the

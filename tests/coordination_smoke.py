@@ -38,15 +38,21 @@ def request(path, data, headers, status=200):
         con.close()
 
 
-def mcp(who, tool, chat="alpha", refused=False, **arguments):
+def mcp(who, tool, chat="alpha", refused=False, hint=None, **arguments):
     data = {"id": 1, "method": "tools/call", "jsonrpc": "2.0",
             "params": {"name": tool, "arguments": arguments}}
-    reply = request("/mcp", data, {"Authorization": "Bearer " + keys[who],
-                    "Accept": "application/json, text/event-stream", "X-Crew-Session": chat})
+    headers = {"Authorization": "Bearer " + keys[who], "Accept": "application/json, text/event-stream"}
+    if isinstance(chat, dict):
+        data["params"]["_meta"] = chat
+    else:
+        headers["X-Crew-Session"] = chat
+    reply = request("/mcp", data, headers)
     if refused:
         assert "error" in reply or reply["result"].get("isError")
         return
     assert "result" in reply and not reply["result"].get("isError"), (tool, reply.get("error"))
+    if hint:
+        assert any(hint in item.get("text", "") for item in reply["result"]["content"][1:])
     return reply["result"]["structuredContent"]
 
 
@@ -148,3 +154,28 @@ mcp("review", "post_message", to="build/alpha", reply_to=second, body="Taking AB
 assert panel(filters={"ref": str(second)})["messages"][-1]["responsible"] == "review"
 assert not mcp("build", "whoami").get("coordination")
 print("Ownership retained on silence and plain reply, withdrawn and explicitly accepted")
+
+for source in ("openai/session", "com.anthropic/session"):
+    chat = {source: str(uuid.uuid4())}
+    other = {source: str(uuid.uuid4())}
+    me = mcp("review", "whoami", chat)
+    assert me["session_source"] == source
+    for field in ({"project": "SDK"}, {"area": "ABI"}):
+        mcp("review", "subscriptions", chat, action="follow", **field)
+    mcp("build", "post_message", channel="general", body="Unrelated")
+    mcp("build", "post_message", to="review/" + me["session"], body="Question", metadata={"area": "ABI"})
+    assert not mcp("review", "whoami", chat)["subscription_updates"]
+    mcp("build", "post_message", channel="general", body="Change", metadata={"project": "SDK", "area": "ABI"})
+    mcp("review", "subscriptions", chat, action="list", hint="New posts")
+    assert mcp("review", "whoami", chat)["subscription_updates"]
+    assert not mcp("review", "whoami", other)["subscription_updates"]
+    wake = mcp("review", "wait_for_updates", chat, subscriptions=True, scope="inbox", kinds=["message"])
+    assert any(event["kind"] == "subscription" for event in wake["events"])
+    updates = mcp("review", "subscriptions", chat, action="read", hint="Unread inbox")
+    assert [m["body"] for m in updates["messages"]] == ["Change"]
+    assert not mcp("review", "whoami", chat)["subscription_updates"]
+    assert len(mcp("review", "read_messages", chat, scope="inbox")["messages"]) == 1
+    for field in ({"project": "SDK"}, {"area": "ABI"}):
+        mcp("review", "subscriptions", chat, action="unfollow", **field)
+    assert not mcp("review", "subscriptions", chat, action="list")["filters"]
+    print(source, "chat isolation, deduplication, inbox and subscription hints")
