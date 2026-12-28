@@ -232,13 +232,40 @@
         display: grid;
         gap: 4px;
         margin-top: 12px;
-        max-height: 65vh;
-        overflow: auto;
+        grid-template-columns: minmax(0, 1fr);
+      }
+      #accessFilter {
+        margin-top: 8px;
+        font-size: 14px;
+        padding-block: 7px;
+      }
+      #pager {
+        border-top: 1px solid var(--border);
+        margin-top: 10px;
+        padding-top: 10px;
+      }
+      #pager button:disabled { cursor: default; }
+      #range { font-variant-numeric: tabular-nums; }
+      #choosePerson { display: none; }
+      .person .text > span, .person small {
+        display: block;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .person .avatar {
+        min-width: 32px;
+        height: 32px;
+        border-radius: 50%;
+      }
+      .person[aria-pressed="true"] .avatar {
+        background: var(--accent);
+        color: white;
       }
       .person {
         border: 0;
         text-align: left;
-        padding: 12px;
+        padding: 6px 8px;
         width: 100%;
         min-width: 0;
         background: transparent;
@@ -384,9 +411,10 @@
           gap: 14px;
           margin-top: 16px;
         }
-        .list {
-          max-height: 210px;
-        }
+        #choosePerson { display: block; width: 100%; }
+        #peopleGrid:not(.choosing) #choosePerson ~ * { display: none; }
+        #peopleGrid.choosing #choosePerson { margin-bottom: 10px; }
+        #peopleGrid.choosing #detail { display: none; }
         main {
           padding-top: 24px;
         }
@@ -492,13 +520,24 @@
         </header>
         <div class="grid" id="peopleGrid">
           <aside class="card">
+            <button id="choosePerson" aria-controls="list" aria-expanded="false">Выбрать пользователя</button>
             <input
               type="search"
               id="search"
-              placeholder="Поиск по имени или агенту"
-              aria-label="Поиск по имени или агенту"
+              placeholder="Имя, логин или агент"
+              aria-label="Имя, логин или агент"
             />
+            <select id="accessFilter" aria-label="Доступ в личный кабинет">
+              <option value="">Все пользователи</option>
+              <option value="yes">С доступом в кабинет</option>
+              <option value="no">Без доступа в кабинет</option>
+            </select>
             <div id="list" class="list"></div>
+            <div id="pager" class="row between">
+              <button id="prevUsers" aria-label="Предыдущая страница">←</button>
+              <small id="range" role="status"></small>
+              <button id="nextUsers" aria-label="Следующая страница">→</button>
+            </div>
           </aside>
           <section class="card detail" id="detail"></section>
         </div>
@@ -555,7 +594,7 @@
         selected = null;
         $("modal").close();
         $("login").reset();
-        $("search").value = "";
+        resetDirectory();
         $("myName").textContent = "";
         $("list").replaceChildren();
         $("detail").replaceChildren();
@@ -621,28 +660,65 @@
         render();
       }
       const agentsFor = (u) => model.agents.filter((a) => a.owner === u.id);
+      const pageSize = 6;
+      let previousUser;
+      function choosePerson(open) {
+        $("peopleGrid").classList.toggle("choosing", open);
+        $("choosePerson").setAttribute("aria-expanded", String(open));
+        $("choosePerson").textContent = open ? "Назад к карточке" : "Выбрать пользователя";
+      }
+      function resetDirectory() {
+        $("search").value = $("accessFilter").value = "";
+        previousUser = null;
+        choosePerson(false);
+      }
       function render() {
-        const q = $("search").value.toLowerCase().trim(),
-          list = $("list"),
-          out = $("detail");
+        const q = $("search").value.toLowerCase().trim().replace(/^@/, "");
+        const access = $("accessFilter").value;
+        const matches = model.users.filter(u =>
+          (!access || u.access === (access === "yes")) &&
+          (!q || [u.handle, u.name, ...agentsFor(u).map(a => a.name)]
+            .some(v => v.toLowerCase().includes(q))));
+        const index = Math.max(0, matches.findIndex(u => u.id === selected));
+        const start = Math.floor(index / pageSize) * pageSize;
+        const end = Math.min(start + pageSize, matches.length);
+        const list = $("list"), out = $("detail");
         list.replaceChildren();
         out.replaceChildren();
-        for (const u of model.users) {
+        $("pager").hidden = matches.length <= pageSize;
+        $("range").textContent = (start + 1) + "–" + end + " из " + matches.length;
+        $("prevUsers").disabled = start === 0;
+        $("nextUsers").disabled = end === matches.length;
+        function goTo(user) {
+          selected = user.id;
+          render();
+        }
+        $("prevUsers").onclick = () => goTo(matches[start - pageSize]);
+        $("nextUsers").onclick = () => goTo(matches[end]);
+        if (!matches.length) {
+          list.append(make("p", "Ничего не найдено", "empty"),
+            button("Сбросить фильтры", () => {
+              $("search").value = $("accessFilter").value = "";
+              render();
+            }, "link"));
+          out.append(make("p", "Измените поиск или фильтр доступа.", "empty"));
+          return;
+        }
+        selected = matches[index].id;
+        for (const u of matches.slice(start, end)) {
           const agents = agentsFor(u);
-          if (
-            ![u.handle, u.name, ...agents.map((a) => a.name)].some((v) =>
-              v.toLowerCase().includes(q),
-            )
-          )
-            continue;
           const b = button(
             "",
             () => {
-              selected = u.id;
-              render();
+              if ($("choosePerson").offsetWidth) resetDirectory();
+              else choosePerson(false);
+              goTo(u);
+              if ($("choosePerson").offsetWidth) $("choosePerson").focus();
+              else list.querySelector('[aria-pressed="true"]').focus();
             },
             "person",
           );
+          b.title = u.name + " · @" + u.handle + " · Агентов: " + agents.length;
           b.setAttribute("aria-pressed", String(u.id === selected));
           b.append(
             make("span", u.name.slice(0, 1).toUpperCase(), "avatar"),
@@ -651,9 +727,7 @@
           );
           list.append(b);
         }
-        if (!list.childElementCount) list.append(make("p", "Ничего не найдено", "empty"));
-        const u = model.users.find((u) => u.id === selected);
-        if (!u) return;
+        const u = matches[index];
         const agents = agentsFor(u),
           free = model.agents.filter((a) => !a.owner);
         out.append(
@@ -867,8 +941,9 @@
           const result = await api({ ...operation, ...Object.fromEntries(new FormData(e.target)) });
           if (result.id) {
             selected = result.id;
-            $("search").value = "";
+            resetDirectory();
           }
+          if (operation.op === "access") $("accessFilter").value = "";
           if (result.key) showKey(result.key);
           else {
             $("modal").close();
@@ -909,7 +984,19 @@
           notice(err.message);
         }
       };
-      $("search").oninput = render;
+      $("choosePerson").onclick = () => {
+        const open = !$("peopleGrid").classList.contains("choosing");
+        if (!open) {
+          selected = previousUser;
+          resetDirectory();
+          render();
+        } else {
+          previousUser = selected;
+          choosePerson(true);
+          $("search").focus();
+        }
+      };
+      $("search").oninput = $("accessFilter").onchange = render;
       $("addUser").onclick = () => openForm("user");
       window.addEventListener("pageshow", (e) => {
         if (e.persisted) location.reload();
