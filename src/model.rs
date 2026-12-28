@@ -36,7 +36,7 @@ pub struct RequestDiagnostics {
 
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct WhoAmI {
-    /// Human reminders and pending offers for which this chat is still responsible.
+    /// Human reminders, pending offers and unread declines for this chat.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub coordination: Vec<serde_json::Value>,
     /// Optional header and metadata names. Values are hidden.

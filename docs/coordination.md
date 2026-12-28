@@ -30,9 +30,15 @@ Use these optional `post_message` fields only for an actual transfer.
 2. The sender sees the pending offer in `whoami`. The recipient accepts with
    `metadata={"crew_handoff":"accept"}`, `reply_to` set to the offer ID and
    `to` set to the original sender, including the session when present.
-3. To resume alone or ask a different agent, the sender first replies to the
+3. If the recipient cannot take the work, reply to the same address with
+   the offer ID in `reply_to`, `metadata={"crew_handoff":"decline"}` and a
+   reason in the message body. For example, "I no longer have access to CM5."
+   The sender remains responsible and can immediately ask someone else.
+   The panel and the sender's `whoami` show the first 240 characters.
+   Reading the reply in that chat's inbox clears the notice.
+4. To redirect a pending offer, the sender first replies to the
    original destination with `metadata={"crew_handoff":"withdraw"}` and the
-   original offer ID. Only the first valid acceptance or withdrawal succeeds.
+   original offer ID. Only the first valid response or withdrawal succeeds.
 
 The server checks the agent and session labels on both messages. A label
 routes messages within an agent. It is not independent authentication.

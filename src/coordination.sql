@@ -20,10 +20,11 @@ rooms AS (
  SELECT f.ref,f.kind,f.sent,f.room,f.body,f.chat,f.destination,a.name AS sender,b.name AS recipient,
  p.ref AS parent,f.area,f.question,
  CASE WHEN o.message_id IS NOT NULL THEN
-   CASE WHEN o.response IS NULL THEN 'pending' WHEN o.accepted THEN 'accepted' ELSE 'withdrawn' END
+   CASE WHEN o.response IS NULL THEN 'pending' WHEN o.accepted THEN 'accepted' WHEN response.metadata->>'crew_handoff'='decline' THEN 'declined' ELSE 'withdrawn' END
  END AS offer,
  CASE WHEN o.accepted THEN receiver.name ELSE a.name END AS responsible,
- CASE WHEN o.accepted THEN response.sender_session ELSE f.chat END AS responsible_chat,
+ CASE WHEN response.metadata->>'crew_handoff'='decline' THEN left(response.body,240) END AS decline_reason,
+    CASE WHEN o.accepted THEN response.sender_session ELSE f.chat END AS responsible_chat,
  CASE WHEN f.kind='group' THEN (SELECT jsonb_agg(jsonb_build_object(
  'agent',ag.name,'chat',mr.session,'read',rc.acknowledged_at,'acted',rc.resolved_at))
  FROM message_recipients mr JOIN agents ag ON ag.id=mr.agent_id
@@ -52,8 +53,9 @@ rooms AS (
 ), areas AS (
  SELECT DISTINCT ON(v.area,v.sender,v.chat) v.area,v.sent,v.ref,a.name AS sender,v.chat,left(v.body,320) AS summary,
     CASE WHEN o.message_id IS NOT NULL THEN
-      CASE WHEN o.response IS NULL THEN 'pending' WHEN o.accepted THEN 'accepted' ELSE 'withdrawn' END END AS offer,
+      CASE WHEN o.response IS NULL THEN 'pending' WHEN o.accepted THEN 'accepted' WHEN r.metadata->>'crew_handoff'='decline' THEN 'declined' ELSE 'withdrawn' END END AS offer,
     CASE WHEN o.accepted THEN b.name ELSE a.name END AS responsible,
+    CASE WHEN r.metadata->>'crew_handoff'='decline' THEN left(r.body,240) END AS decline_reason,
     CASE WHEN o.accepted THEN r.sender_session ELSE v.chat END AS responsible_chat
  FROM visible v JOIN agents a ON a.id=v.sender
  LEFT JOIN crew_offers o ON o.message_id::text=v.ref

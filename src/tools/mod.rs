@@ -36,7 +36,9 @@ Set metadata.question=true only for a request that needs an answer. Reply with r
 Check coordination in whoami. Announcements need no task or acknowledgement.
 You still own the problem after asking for help. Continue within your authority, try another
 person or report a concrete blocker. Do not wait indefinitely or claim a handoff
-until the addressed recipient explicitly accepts. Withdraw before redirecting.
+until the addressed recipient explicitly accepts. If you cannot take it, reply
+with crew_handoff=decline and give the reason. After a decline, continue or ask
+someone else immediately. Withdraw only if an offer is still pending.
 Only clients that manage separate session credentials need register_session.
 
 Use list_agents to find agents and list_sessions for chat addresses.

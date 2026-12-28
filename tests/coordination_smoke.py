@@ -125,6 +125,21 @@ assert panel(filters={"ref": str(first)})["messages"][-1]["responsible"] == "bui
 mcp("build", "post_message", to="review/alpha", reply_to=first, body="I am handling this",
     metadata={"crew_handoff": "withdraw"})
 assert not mcp("build", "whoami").get("coordination")
+declined = offer()
+reason = "I no longer have access to the CM5 bench."
+mcp("review", "post_message", "other", refused=True, to="build/alpha", reply_to=declined,
+    body=reason, metadata={"crew_handoff": "decline"})
+mcp("review", "post_message", to="build/alpha", reply_to=declined,
+    body=reason, metadata={"crew_handoff": "decline"})
+status = panel(filters={"ref": str(declined)})["messages"][-1]
+assert status["offer"] == "declined" and status["responsible"] == "build"
+assert status["decline_reason"] == reason
+assert not mcp("build", "whoami", "other").get("coordination")
+notice = mcp("build", "whoami")["coordination"][0]
+assert notice["action"] == "declined_continue_or_redirect" and notice["reason"] == reason
+mcp("build", "read_messages", scope="inbox")
+assert not mcp("build", "whoami").get("coordination")
+print("Decline, reason, unchanged owner and immediate retry")
 second = offer()
 mcp("review", "post_message", refused=True, to="build/alpha", reply_to=first,
     body="Late acceptance", metadata={"crew_handoff": "accept"})

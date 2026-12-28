@@ -77,8 +77,9 @@ pub struct PostMessageArgs {
     pub reply_to: Option<i64>,
     /// Optional metadata. Set area to describe your scope. Set question=true only to request a reply.
     /// For a direct transfer use area and crew_handoff=offer. You remain responsible until the
-    /// recipient replies with crew_handoff=accept. To keep the work or ask another agent,
-    /// first send crew_handoff=withdraw to the original destination with reply_to set to the offer ID.
+    /// recipient replies with crew_handoff=accept. To refuse, reply with crew_handoff=decline
+    /// and explain why in body. Use reply_to with the offer ID for either reply.
+    /// Withdraw a pending offer before redirecting it. A decline needs no withdrawal.
     #[serde(default)]
     #[schemars(schema_with = "crate::model::any_json_schema")]
     pub metadata: Option<serde_json::Value>,

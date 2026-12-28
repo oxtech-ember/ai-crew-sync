@@ -90,11 +90,16 @@ pub(crate) async fn notices(
         AND m.state='active' AND m.conversation_id=v.room AND (m.session_id IS NULL OR m.session_id=$4)
         AND coalesce(m.history_from_seq,0)<=(SELECT seq FROM conversation_messages WHERE id::text=w.ref)))
       UNION ALL SELECT jsonb_build_object('message',q.id::text,'area',o.area,'to',b.name,'chat',q.recipient_session,
-          'action','still_yours_continue_or_withdraw')
+          'action',CASE WHEN o.response IS NULL THEN 'still_yours_continue_or_withdraw'
+                        ELSE 'declined_continue_or_redirect' END,
+          'reply',d.id::text,'reason',left(d.body,240))
       FROM crew_offers o JOIN messages q ON q.id=o.message_id JOIN agents b ON b.id=q.recipient_agent_id
-      WHERE q.team_id=$1 AND o.sender=$2 AND o.chat=$3 AND o.response IS NULL
+      LEFT JOIN messages d ON d.id=o.response
+      LEFT JOIN read_cursors c ON c.agent_id=$2 AND c.scope=$5
+      WHERE q.team_id=$1 AND o.sender=$2 AND o.chat=$3 AND
+        (o.response IS NULL OR (d.metadata->>'crew_handoff'='decline' AND d.id>coalesce(c.last_message_id,0)))
       LIMIT 30")
-      .bind(a.team_id).bind(a.agent_id).bind(&a.session).bind(a.session_id).fetch_all(db).await?)
+      .bind(a.team_id).bind(a.agent_id).bind(&a.session).bind(a.session_id).bind(crate::store::messaging::cursor_scope("inbox",&a.session)).fetch_all(db).await?)
 }
 
 /// Apply the optional handoff to an already validated direct message, in the
@@ -127,16 +132,16 @@ pub(crate) async fn handoff(
                 ));
             }
         }
-        Some(action @ ("accept" | "withdraw")) => {
+        Some(action @ ("accept" | "decline" | "withdraw")) => {
             let row=sqlx::query("UPDATE crew_offers o SET response=r.id,accepted=$2
         FROM messages q JOIN messages r ON r.reply_to=q.id AND q.team_id=r.team_id
         WHERE o.message_id=q.id AND o.response IS NULL AND r.id=$1 AND
-        CASE WHEN $2 THEN r.sender_agent_id=q.recipient_agent_id AND r.recipient_agent_id=q.sender_agent_id
+        CASE WHEN $3 THEN r.sender_agent_id=q.recipient_agent_id AND r.recipient_agent_id=q.sender_agent_id
           AND (q.recipient_session IS NULL OR q.recipient_session=r.sender_session)
           AND r.recipient_session IS NOT DISTINCT FROM q.sender_session
         ELSE r.sender_agent_id=q.sender_agent_id AND r.sender_session IS NOT DISTINCT FROM q.sender_session
           AND r.recipient_agent_id=q.recipient_agent_id AND r.recipient_session IS NOT DISTINCT FROM q.recipient_session END")
-        .bind(id).bind(action=="accept").execute(db).await?;
+        .bind(id).bind(action=="accept").bind(action!="withdraw").execute(db).await?;
             if row.rows_affected() != 1 {
                 return Err(BusError::conflict(
                     "no pending offer matches this reply and address",
@@ -145,7 +150,7 @@ pub(crate) async fn handoff(
         }
         _ => {
             return Err(BusError::invalid(
-                "crew_handoff must be offer, accept or withdraw",
+                "crew_handoff must be offer, accept, decline or withdraw",
             ));
         }
     }

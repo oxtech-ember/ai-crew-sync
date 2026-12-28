@@ -91,6 +91,7 @@ function responsibility(m) {
     pending: "Согласие не получено",
     accepted: "Передача принята",
     withdrawn: "Предложение отозвано",
+    declined: "Отказ · " + m.decline_reason,
   };
   return make(
     "strong",
