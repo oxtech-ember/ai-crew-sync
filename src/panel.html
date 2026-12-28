@@ -447,6 +447,22 @@
       .crew-row {padding:18px 22px; margin:14px 0; display:grid; gap:8px; overflow-wrap:anywhere; justify-items:start}
       .crew-row>* {min-width:0; max-width:100%}
       .crew-body { white-space:pre-wrap }
+      .crew-row { padding:14px 18px; gap:5px; grid-template-columns:minmax(0,1fr) }
+      .crew-row .crew-bar { margin:4px 0 0 }
+      .crew-row button { white-space:normal; overflow-wrap:anywhere }
+      .page-controls { display:flex; align-items:center; gap:12px; justify-content:center; margin:12px 0 }
+      .page-controls button:disabled { cursor:default }
+      .page-controls small { font-variant-numeric:tabular-nums }
+      summary { cursor:pointer; color:var(--accent); font-weight:600 }
+      #coord details, .agent details { width:100%; margin-top:6px }
+      .crew-row details > div, .agent details > div { max-height:35vh; overflow:auto }
+      #coordSearch { max-width:440px; margin-top:10px }
+      @media (max-width:720px) {
+        #crewTabs { flex-wrap:nowrap; overflow-x:auto; padding-bottom:6px }
+        #crewTabs button { flex:none }
+        .crew-row { padding:12px }
+        #filters label { flex-basis:42% }
+      }
       #coord header {flex-wrap:wrap}
     </style>
   </head>
@@ -508,6 +524,8 @@
         <input name="ref" type="hidden">
         <button class="primary">Найти</button><button type="button" id="clearFeed">Сбросить</button>
        </form>
+       <input type="search" id="coordSearch" hidden>
+       <div id="coordPager"></div>
        <div id="rows"></div>
       </section>
       <div id="people">
@@ -661,6 +679,28 @@
       }
       const agentsFor = (u) => model.agents.filter((a) => a.owner === u.id);
       const pageSize = 6;
+      let agentStart = 0, agentOwner;
+      function pageControls(start, count, move, total) {
+        const prev = button("←", () => move(start - pageSize));
+        const next = button("→", () => move(start + pageSize));
+        prev.setAttribute("aria-label", "Предыдущая страница");
+        next.setAttribute("aria-label", "Следующая страница");
+        prev.disabled = start === 0;
+        next.disabled = count <= pageSize;
+        const end = start + Math.min(count, pageSize);
+        const range = count ? (start + 1) + "–" + end : "Нет записей";
+        const label = make("small", total ? range + " из " + total : range);
+        label.setAttribute("role", "status");
+        const bar = box("page-controls", prev, label, next);
+        bar.hidden = prev.disabled && next.disabled;
+        return bar;
+      }
+      function disclosure(parent, title) {
+        const details = make("details"), body = make("div");
+        details.append(make("summary", title), body);
+        parent.append(details);
+        return body;
+      }
       let previousUser;
       function choosePerson(open) {
         $("peopleGrid").classList.toggle("choosing", open);
@@ -749,7 +789,13 @@
           out.append(
             make("div", model.personal ? "Попросите администратора привязать агента к вашей учётной записи." : "Добавьте агента для первого клиента, затем выдайте ему ключ.", "empty"),
           );
-        for (const a of agents) {
+        if (agentOwner !== u.id || agentStart >= agents.length) agentStart = 0;
+        agentOwner = u.id;
+        out.append(pageControls(agentStart, agents.length - agentStart, start => {
+          agentStart = start;
+          render();
+        }, agents.length));
+        for (const a of agents.slice(agentStart, agentStart + pageSize)) {
           const k = model.keys.find((k) => k.agent === a.name);
           const tools = box("actions");
           if (!a.disabled)
@@ -788,10 +834,12 @@
               ),
             );
           }
-          for (const sub of model.subscriptions.filter((s) => s.agent === a.name)) {
+          const chats = model.subscriptions.filter(s => s.agent === a.name);
+          const subscriptions = chats.length > 2 ? disclosure(card, "Подписки чатов · " + chats.length) : card;
+          for (const sub of chats) {
             const filters = sub.filters.map(({project, area}) =>
               [project, area].filter(Boolean).join(" / ")).join(", ");
-            card.append(box("key",
+            subscriptions.append(box("key",
               box("text", make("strong", "Чат " + sub.chat), make("small", "Подписки · " + filters)),
               make("span", "Новых публикаций · " + sub.unread, "badge")));
           }

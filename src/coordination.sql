@@ -41,7 +41,10 @@ rooms AS (
  AND ($3->>'since' IS NULL OR f.sent>=($3->>'since')::timestamptz)
  AND ($3->>'area' IS NULL OR f.area=$3->>'area')
  AND ($3->>'ref' IS NULL OR $3->>'ref' IN (f.ref,f.parent))
- ORDER BY f.sent DESC,f.ref DESC LIMIT 51 OFFSET greatest(0,coalesce(($3->>'offset')::int,0))
+ ORDER BY f.sent DESC,f.ref DESC
+ -- One extra row enables Next. Older panels request 50 messages by default.
+ LIMIT least(50, greatest(1, coalesce(($3->>'page_size')::int, 50))) + 1
+ OFFSET greatest(0,coalesce(($3->>'offset')::int,0))
 ), waits AS (
  SELECT v.ref,v.kind,v.sent,v.area,v.chat,a.name AS sender,b.name AS recipient,w.chat AS destination,
  u.handle AS reminded_by,n.sent AS reminded_at,rc.acknowledged_at

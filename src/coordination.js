@@ -22,11 +22,18 @@ function resetCoord() {
     b.classList.toggle("primary", b.dataset.page === "people");
   $("due").textContent = "";
   $("filters").reset();
+  $("coordSearch").value = "";
+  $("coordPager").replaceChildren();
 
   for (const k of ["rows", "room"]) $(k).replaceChildren();
 }
 function selectPage(name) {
   section = name;
+  $("coordSearch").value = "";
+  $("coordSearch").hidden = true;
+  $("coordPager").replaceChildren();
+  $("rows").replaceChildren();
+  overview = null;
   offset = 0;
   if (name === "people") {
     version++;
@@ -50,7 +57,7 @@ function jump(ref) {
 }
 async function refreshCoord() {
   const request = ++version;
-  const filters = { offset };
+  const filters = { offset, page_size: pageSize };
   if (section === "feed")
     for (const [k, v] of new FormData($("filters")))
       if (v.trim()) filters[k] = k === "since" ? new Date(v).toISOString() : v.trim();
@@ -71,6 +78,7 @@ async function refreshCoord() {
       $("room").replaceChildren();
       $("due").textContent = "";
       $("rows").replaceChildren(small(e.message));
+      $("coordPager").replaceChildren();
       overview = null;
     }
   }
@@ -101,6 +109,38 @@ function responsibility(m) {
       (m.responsible_chat ? "/" + m.responsible_chat : ""),
   );
 }
+$("coordSearch").oninput = () => {
+  offset = 0;
+  if (overview) renderCoord();
+};
+function visibleRows(data) {
+  const search = $("coordSearch");
+  const isFeed = section === "feed";
+  search.hidden = isFeed;
+  const hints = {
+    groups: "Группа, канал или участник",
+    waits: "Отправитель, получатель или область",
+    areas: "Область, агент или текст уведомления",
+  };
+  let rows = data.messages;
+  if (!isFeed) {
+    search.placeholder = hints[section];
+    search.setAttribute("aria-label", hints[section]);
+    const q = search.value.trim().toLowerCase();
+    rows = (section === "groups" ? data.rooms : data[section]).filter(r =>
+      !q || [r.title, r.topic, r.creator, r.sender, r.chat, r.recipient, r.destination,
+        r.area, r.responsible, r.summary, ...(r.members || []).flatMap(m => [m.agent, m.chat])]
+        .some(value => value?.toLowerCase().includes(q)));
+    if (offset >= rows.length) offset = Math.max(0, Math.ceil(rows.length / pageSize) - 1) * pageSize;
+  }
+  const start = isFeed ? 0 : offset;
+  $("coordPager").replaceChildren(pageControls(offset, rows.length - start, next => {
+    offset = next;
+    if (isFeed) refreshCoord();
+    else renderCoord();
+  }, isFeed ? undefined : rows.length));
+  return rows.slice(start, start + pageSize);
+}
 function renderCoord() {
   const out = $("rows"),
     data = overview;
@@ -114,10 +154,11 @@ function renderCoord() {
   $("filters").hidden = section !== "feed";
   $("due").textContent = "Вопросы · " + data.waits.length;
   out.replaceChildren();
+  const rows = visibleRows(data);
   const roomNames = new Map(data.rooms.map((r) => [r.id, r.title]));
   if (section === "groups") {
     if (!data.groups_enabled) out.append(small("Групповые обсуждения для команды отключены."));
-    for (const r of data.rooms) {
+    for (const r of rows) {
       const item = card(
         small(r.kind === "group" ? "Обсуждение" : "Канал"),
         make("h3", r.title),
@@ -130,8 +171,9 @@ function renderCoord() {
         ),
       );
       if (r.topic) item.append(make("p", r.topic));
-      for (const m of r.members || [])
-        item.append(
+      if (r.members?.length) {
+        const members = disclosure(item, "Участники · " + r.members.length);
+        for (const m of r.members) members.append(
           make(
             "p",
             m.agent +
@@ -144,12 +186,15 @@ function renderCoord() {
               when(m.left || m.joined),
           ),
         );
+      }
       item.append(button("Открыть переписку", () => openFeed({ room: r.id })));
       out.append(item);
     }
   }
   if (section === "feed") {
-    for (const m of data.messages.slice(0, 50)) {
+    for (const m of rows) {
+      const preview = m.body.slice(0, 300).split("\n", 4).join("\n");
+      const shortened = preview.length < m.body.length;
       const item = card(
         small(when(m.sent) + " · " + m.ref),
         make(
@@ -159,11 +204,23 @@ function renderCoord() {
             " → " +
             (m.recipient ? address(m.recipient, m.destination) : roomNames.get(m.room)),
         ),
-        make("p", m.body, "crew-body"),
+        make("p", shortened ? preview + "…" : m.body, "crew-body"),
       );
+      if (shortened) {
+        const body = item.querySelector(".crew-body");
+        const toggle = button("Читать полностью", () => {
+          const open = toggle.getAttribute("aria-expanded") !== "true";
+          body.textContent = open ? m.body : preview + "…";
+          toggle.textContent = open ? "Свернуть" : "Читать полностью";
+          toggle.setAttribute("aria-expanded", String(open));
+        }, "link");
+        toggle.setAttribute("aria-expanded", "false");
+        item.append(toggle);
+      }
       if (m.offer) item.append(responsibility(m));
-      for (const r of m.receipts || [])
-        item.append(
+      if (m.receipts?.length) {
+        const receipts = disclosure(item, "Статус чтения · " + m.receipts.length);
+        for (const r of m.receipts) receipts.append(
           small(
             r.agent +
               (r.chat ? "/" + r.chat : " · общий адрес") +
@@ -172,6 +229,7 @@ function renderCoord() {
               (r.acted ? " · обработано " + when(r.acted) : ""),
           ),
         );
+      }
       const links = box(
         "crew-bar",
         button("Ответы", () => jump(m.ref)),
@@ -184,22 +242,6 @@ function renderCoord() {
         item.append(small("Напомнил " + w.reminded_by + " · " + when(w.reminded_at)));
       out.append(item);
     }
-    const pager = box("crew-bar");
-    if (offset)
-      pager.append(
-        button("Новее", () => {
-          offset -= 50;
-          refreshCoord();
-        }),
-      );
-    if (data.messages.length > 50)
-      pager.append(
-        button("Ранее", () => {
-          offset += 50;
-          refreshCoord();
-        }),
-      );
-    if (pager.childElementCount) out.append(pager);
   }
   if (section === "waits") {
     out.append(
@@ -207,8 +249,8 @@ function renderCoord() {
         "Вопросы без связанного ответа. За решение по-прежнему отвечает инициатор, пока передачу не приняли.",
       ),
     );
-    if (!data.waits.length) out.append(small("Нет вопросов без связанного ответа."));
-    for (const w of data.waits) {
+    if (!data.waits.length && !$("coordSearch").value.trim()) out.append(small("Нет вопросов без связанного ответа."));
+    for (const w of rows) {
       const to =
         w.kind === "group" && !w.destination
           ? w.recipient + " · общий адрес"
@@ -250,9 +292,9 @@ function renderCoord() {
         "По каждой области показано открытое предложение передачи или последнее уведомление чата. Это не блокировка.",
       ),
     );
-    if (!data.areas.length) out.append(small("Пока нет уведомлений с metadata.area."));
+    if (!data.areas.length && !$("coordSearch").value.trim()) out.append(small("Пока нет уведомлений с metadata.area."));
     let group;
-    for (const a of data.areas) {
+    for (const a of rows) {
       if (group !== a.area) {
         group = a.area;
         out.append(button(group, () => openFeed({ area: a.area })));
@@ -268,7 +310,9 @@ function renderCoord() {
       );
     }
   }
-  if (!out.childElementCount) out.append(small("Пока нет записей по выбранным условиям."));
+  if (!rows.length && section !== "feed" && $("coordSearch").value.trim())
+    out.append(small("Ничего не найдено. Измените запрос."));
+  else if (!out.childElementCount) out.append(small("Пока нет записей по выбранным условиям."));
 }
 for (const b of $("crewTabs").children) b.onclick = () => selectPage(b.dataset.page);
 $("filters").onsubmit = (e) => {
@@ -284,6 +328,7 @@ setInterval(() => {
     model?.observe &&
     !document.hidden &&
     section !== "people" &&
+    !coord.querySelector('details[open], [aria-expanded="true"]') &&
     document.activeElement?.tagName !== "INPUT"
   )
     refreshCoord();
