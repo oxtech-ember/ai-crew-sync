@@ -3,7 +3,7 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width,initial-scale=1" />
-    <title>Пользователи · Crew Sync</title>
+    <title>Crew Sync</title>
     <style nonce="{{nonce}}">
       :root {
         font:
@@ -437,7 +437,7 @@
           >
             <path d="M6 10l10-6 10 6v12l-10 6-10-6zm0 0 10 6 10-6M16 16v12" />
           </svg>
-          Crew Sync <small>Администрирование</small>
+          Crew Sync <small id="mode">Управление доступом</small>
         </div>
         <div class="row" id="identity" hidden>
           <span id="myName"></span><button id="exit">Выйти</button>
@@ -447,20 +447,20 @@
     <main class="wrap">
       <form method="post" id="login" class="card" hidden>
         <div>
-          <div class="eyebrow">Управление командой</div>
-          <h1>Вход администратора</h1>
+          <div class="eyebrow">Управление доступом</div>
+          <h1>Вход в Crew Sync</h1>
           <p class="muted">
-            Введите ключ администратора команды. Ключ агента для MCP здесь не подходит.
+            Используйте ключ кабинета или администратора. Ключ агента предназначен для MCP.
           </p>
         </div>
         <label
-          >Ключ администратора<input
+          >Ключ входа<input
             name="key"
             type="password"
             required
             maxlength="256"
             autocomplete="off"
-            placeholder="acsa_…"
+            placeholder="Ключ входа"
         /></label>
         <div id="loginError" class="error" role="alert" hidden></div>
         <button class="primary">Войти</button>
@@ -485,12 +485,12 @@
       <div id="people">
         <header>
           <div>
-            <h1>Пользователи</h1>
+            <h1 id="pageTitle">Пользователи</h1>
             <p class="muted" id="stats"></p>
           </div>
           <button class="primary" id="addUser">+ Добавить пользователя</button>
         </header>
-        <div class="grid">
+        <div class="grid" id="peopleGrid">
           <aside class="card">
             <input
               type="search"
@@ -550,6 +550,7 @@
       }
       function signOut() {
         resetCoord();
+        $("mode").textContent = "Управление доступом";
         model = null;
         selected = null;
         $("modal").close();
@@ -577,11 +578,11 @@
             if (!data) return null;
             throw Error(
               data.op === "login"
-                ? "Проверьте ключ администратора."
+                ? "Проверьте ключ входа."
                 : "Сеанс завершён. Войдите снова.",
             );
           }
-          if(data?.op==="coordinate" && res.status===409)throw Error("Состояние изменилось. Обновите данные.");
+          if(["coordinate", "access"].includes(data?.op) && res.status===409)throw Error("Состояние изменилось. Обновите данные.");
           throw Error(
             {
               400: "Проверьте значения полей.",
@@ -602,15 +603,18 @@
         if (!data) return;
         model = data;
         $("crewTabs").hidden=!model.observe;
+        $("addUser").hidden = model.personal;
+        $("peopleGrid").querySelector("aside").hidden = model.personal;
+        $("peopleGrid").style.gridTemplateColumns = model.personal ? "1fr" : "";
+        $("mode").textContent = model.personal ? "Личный кабинет" : "Администрирование";
+        $("pageTitle").textContent = model.personal ? "Мои агенты" : "Пользователи";
         selected =
           selected || model.users.find((u) => u.handle === model.me)?.id || model.users[0]?.id;
         $("login").hidden = true;
         $("panel").hidden = $("identity").hidden = false;
         $("myName").textContent = model.team + " / " + model.me;
         $("stats").textContent =
-          "Учётных записей: " +
-          model.users.length +
-          "  ·  Агентов: " +
+          (model.personal ? "" : "Учётных записей: " + model.users.length + "  ·  ") + "Агентов: " +
           model.agents.length +
           "  ·  Неотозванных ключей: " +
           model.keys.length;
@@ -657,16 +661,19 @@
             "row head",
             make("span", u.name.slice(0, 1).toUpperCase(), "avatar big"),
             box("text", make("h2", u.name), make("small", "@" + u.handle)),
-            make("span", u.admin ? "Администратор" : "Пользователь", "badge"),
+            make("span", model.personal ? "Владелец" : u.admin ? "Администратор" : "Пользователь", "badge"),
           ),
         );
         const buttons = box("actions");
         if (free.length) buttons.append(button("Привязать агента", () => openForm("assign", u)));
-        buttons.append(button("+ Добавить агента", () => openForm("agent", u), "primary"));
+        if (!model.personal) {
+          buttons.append(button(u.access ? "Закрыть доступ в кабинет" : "Выдать доступ в кабинет", () => openForm("access", u)));
+          buttons.append(button("+ Добавить агента", () => openForm("agent", u), "primary"));
+        }
         out.append(box("row between section", make("h3", "Агенты · " + agents.length), buttons));
         if (!agents.length)
           out.append(
-            make("div", "Добавьте агента для первого клиента, затем выдайте ему ключ.", "empty"),
+            make("div", model.personal ? "Попросите администратора привязать агента к вашей учётной записи." : "Добавьте агента для первого клиента, затем выдайте ему ключ.", "empty"),
           );
         for (const a of agents) {
           const k = model.keys.find((k) => k.agent === a.name);
@@ -676,8 +683,9 @@
               k
                 ? button("Перевыпустить ключ", () => openForm("replace", u, a, k))
                 : button("Выдать ключ", () => openForm("issue", u, a)),
-              button("Отключить", () => openForm("disable", u, a), "link danger"),
             );
+          if (!a.disabled && !model.personal)
+            tools.append(button("Отключить", () => openForm("disable", u, a), "link danger"));
           const card = box(
             "agent",
             box(
@@ -705,6 +713,13 @@
                 button("Отозвать", () => openForm("revoke", u, a, k), "link danger"),
               ),
             );
+          }
+          for (const sub of model.subscriptions.filter((s) => s.agent === a.name)) {
+            const filters = sub.filters.map(({project, area}) =>
+              [project, area].filter(Boolean).join(" / ")).join(", ");
+            card.append(box("key",
+              box("text", make("strong", "Чат " + sub.chat), make("small", "Подписки · " + filters)),
+              make("span", "Новых публикаций · " + sub.unread, "badge")));
           }
           out.append(card);
         }
@@ -734,6 +749,15 @@
         $("cancel").textContent = "Отмена";
         $("save").className = "primary";
         $("save").textContent = "Создать";
+        if (op === "access") {
+          operation.owner = u.id;
+          operation.enable = !u.access;
+          $("title").textContent = "Личный кабинет · @" + u.handle;
+          f.append(make("p", u.access
+            ? "Ключ входа и открытые сеансы кабинета перестанут работать. Ключи агентов сохранятся."
+            : "Владелец сможет выдавать, перевыпускать и отзывать ключи своих агентов. Передайте ему ключ входа по защищённому каналу."));
+          $("save").textContent = u.access ? "Закрыть доступ" : "Выдать ключ входа";
+        }
         if (op === "user") {
           $("title").textContent = "Новый пользователь";
           field("Имя", "name", "Иван Петров");
@@ -806,13 +830,13 @@
       }
       function showKey(key) {
         operation = null;
-        $("title").textContent = "Ключ выдан";
+        $("title").textContent = key.startsWith("acsu_") ? "Ключ входа в кабинет" : "Ключ агента";
         $("cancel").textContent = "Готово";
         $("save").textContent = "Скопировать";
         $("fields").replaceChildren(
           make(
             "p",
-            "Сохраните ключ в менеджере паролей и передайте владельцу по защищённому каналу. После закрытия ключ больше не появится.",
+            model.personal ? "Сохраните ключ в менеджере паролей и подключите агента. Ключ показан один раз." : "Сохраните ключ в менеджере паролей и передайте владельцу по защищённому каналу. После закрытия ключ больше не появится.",
           ),
           make("code", key, "secret"),
         );

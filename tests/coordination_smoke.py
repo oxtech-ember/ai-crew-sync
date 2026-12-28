@@ -167,6 +167,8 @@ for source in ("openai/session", "com.anthropic/session"):
     assert not mcp("review", "whoami", chat)["subscription_updates"]
     mcp("build", "post_message", channel="general", body="Change", metadata={"project": "SDK", "area": "ABI"})
     mcp("review", "subscriptions", chat, action="list", hint="New posts")
+    subscriptions = request("/admin?data=1", None, headers)["subscriptions"]
+    assert [(s["chat"], s["unread"]) for s in subscriptions] == [(me["session"], 1)]
     assert mcp("review", "whoami", chat)["subscription_updates"]
     assert not mcp("review", "whoami", other)["subscription_updates"]
     wake = mcp("review", "wait_for_updates", chat, subscriptions=True, scope="inbox", kinds=["message"])

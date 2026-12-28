@@ -26,13 +26,22 @@ pub enum Actor {
     Cli,
     /// A remote administrative credential.
     Admin(Uuid),
+    Member(Uuid),
 }
 
 impl Actor {
+    fn owner(self) -> Option<Uuid> {
+        if let Self::Member(id) = self {
+            Some(id)
+        } else {
+            None
+        }
+    }
     fn columns(self) -> (&'static str, Option<Uuid>) {
         match self {
             Actor::Cli => ("cli", None),
             Actor::Admin(id) => ("http", Some(id)),
+            Actor::Member(_) => ("http", None),
         }
     }
 }
@@ -178,7 +187,7 @@ fn check_label(label: Option<String>) -> BusResult<Option<String>> {
 /// One audit row, on the same transaction as the mutation it records: the
 /// two commit together or not at all, so a mutation can never outlive a lost
 /// audit write.
-async fn audit(
+pub(crate) async fn audit(
     conn: &mut sqlx::PgConnection,
     actor: Actor,
     action: &str,
@@ -188,8 +197,8 @@ async fn audit(
 ) -> BusResult<()> {
     let (source, admin_id) = actor.columns();
     sqlx::query(
-        "INSERT INTO admin_audit (actor_source, actor_admin_id, action, team_id, subject_id, detail)
-         VALUES ($1, $2, $3, $4, $5, $6)",
+        "INSERT INTO admin_audit (actor_source, actor_admin_id, action, team_id, subject_id, detail,actor_user_id)
+         VALUES ($1, $2, $3, $4, $5, $6,$7)",
     )
     .bind(source)
     .bind(admin_id)
@@ -197,6 +206,7 @@ async fn audit(
     .bind(team_id)
     .bind(subject_id)
     .bind(detail)
+    .bind(actor.owner())
     .execute(conn)
     .await?;
     Ok(())
@@ -556,10 +566,11 @@ pub(crate) async fn issue_or_replace(
     let row: Option<(Uuid, String, bool)> = sqlx::query_as(
         "SELECT a.id, t.slug, (a.disabled_at IS NOT NULL)
          FROM agents a JOIN teams t ON t.id = a.team_id
-         WHERE a.team_id = $1 AND a.name = $2 FOR NO KEY UPDATE OF a",
+         WHERE a.team_id = $1 AND a.name = $2 AND ($3::uuid IS NULL OR a.owner_id=$3) FOR NO KEY UPDATE OF a",
     )
     .bind(team_id)
     .bind(&agent)
+    .bind(actor.owner())
     .fetch_optional(&mut *tx)
     .await?;
     let Some((agent_id, team_slug, disabled)) = row else {
@@ -623,6 +634,14 @@ pub(crate) async fn issue_or_replace(
 }
 
 pub async fn list_tokens(pool: &PgPool, team_id: Uuid) -> BusResult<Vec<TokenRow>> {
+    visible_tokens(pool, team_id, None).await
+}
+
+pub(crate) async fn visible_tokens(
+    pool: &PgPool,
+    team_id: Uuid,
+    owner: Option<Uuid>,
+) -> BusResult<Vec<TokenRow>> {
     let rows: Vec<(
         Uuid,
         String,
@@ -637,11 +656,12 @@ pub async fn list_tokens(pool: &PgPool, team_id: Uuid) -> BusResult<Vec<TokenRow
                (t.revoked_at IS NOT NULL) AS revoked
         FROM api_tokens t
         JOIN agents a ON a.id = t.agent_id
-        WHERE a.team_id = $1
+        WHERE a.team_id = $1 AND ($2::uuid IS NULL OR a.owner_id=$2)
         ORDER BY a.name, t.created_at
         "#,
     )
     .bind(team_id)
+    .bind(owner)
     .fetch_all(pool)
     .await?;
     Ok(rows
@@ -686,12 +706,14 @@ pub async fn revoke_token(
     sqlx::query(
         "SELECT a.id FROM agents a JOIN api_tokens t ON t.agent_id = a.id
           WHERE t.id = $1 AND ($2::uuid IS NULL OR a.team_id = $2)
-          FOR NO KEY UPDATE OF a",
+          AND ($3::uuid IS NULL OR a.owner_id=$3) FOR NO KEY UPDATE OF a",
     )
     .bind(id)
     .bind(team_id)
-    .execute(&mut *tx)
-    .await?;
+    .bind(actor.owner())
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| BusError::not_found("token not found"))?;
     revoke_locked(&mut tx, actor, team_id, id).await?;
     tx.commit().await?;
     Ok(())

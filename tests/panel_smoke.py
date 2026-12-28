@@ -86,6 +86,36 @@ request(replace, 409)
 third = request(issue)["key"]
 initialize(third)
 request(dict(op="disable", agent=names[0]))
+admin_headers = headers.copy()
+personal = request(dict(op="access", owner=uid, enable=True))["key"]
+foreign = next(k for k in request()["keys"] if k["agent"] not in names)
+request(dict(op="login", key=personal))
+state = request()
+headers["X-Crew-CSRF"] = state["csrf"]
+assert state["personal"] and not state["observe"]
+assert [u["id"] for u in state["users"]] == [uid]
+assert sorted(a["name"] for a in state["agents"]) == names
+assert all(k["agent"] in names for k in state["keys"])
+request(dict(op="access", owner=uid, enable=True), 403)
+request(dict(op="agent", owner=uid, name="extra"), 403)
+request(dict(op="issue", agent=foreign["agent"]), 404)
+request(dict(op="revoke", id=foreign["id"]), 404)
+own = request(dict(op="issue", agent=names[1]))["key"]
+initialize(own)
+kid = next(k["id"] for k in request()["keys"] if k["agent"] == names[1])
+new = request(dict(op="replace", agent=names[1], id=kid))["key"]
+initialize(own, 401)
+initialize(new)
+kid = next(k["id"] for k in request()["keys"] if k["agent"] == names[1])
+request(dict(op="revoke", id=kid))
+initialize(new, 401)
+member_headers, headers = headers, admin_headers
+request(dict(op="access", owner=uid, enable=False))
+headers = member_headers
+request(status=401)
+request(dict(op="login", key=personal), 401)
+headers = admin_headers
+print("Personal panel OK: owner scope, key lifecycle, access removal")
 request(dict(op="logout"))
 request(status=401)
 print("Panel OK: one key, rotation, stale confirmation, MCP, revocation, new issue, logout")

@@ -68,7 +68,8 @@ struct Page {
 }
 struct Identity {
     team: Uuid,
-    admin: Uuid,
+    admin: Option<Uuid>,
+    user: Uuid,
     handle: String,
     slug: String,
     digest: Vec<u8>,
@@ -86,21 +87,24 @@ async fn identity(pool: &PgPool, h: &HeaderMap) -> Result<Identity, StatusCode> 
         })
         .ok_or(StatusCode::UNAUTHORIZED)?;
     let digest = hash_token(raw);
-    let (team, admin, handle, slug) = sqlx::query_as::<_, (Uuid, Uuid, String, String)>(
-        "SELECT u.team_id,c.id,u.handle,t.slug FROM panel_sessions s
- JOIN admin_tokens c ON c.id=s.credential
- JOIN team_users u ON u.id=c.owner_id AND u.team_id=c.team_id
+    let (team, admin, user, handle, slug) =
+        sqlx::query_as::<_, (Uuid, Option<Uuid>, Uuid, String, String)>(
+            "SELECT u.team_id,c.id,u.id,u.handle,t.slug FROM panel_sessions s
+ LEFT JOIN admin_tokens c ON c.id=s.credential AND c.revoked_at IS NULL
+ LEFT JOIN panel_access p ON p.id=s.member_access
+ JOIN team_users u ON u.id=coalesce(c.owner_id,p.owner_id)
  JOIN teams t ON t.id=u.team_id
- WHERE s.digest=$1 AND s.expires_at>now() AND c.revoked_at IS NULL",
-    )
-    .bind(&digest)
-    .fetch_optional(pool)
-    .await
-    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
-    .ok_or(StatusCode::UNAUTHORIZED)?;
+ WHERE s.digest=$1 AND s.expires_at>now() AND (p.id IS NOT NULL OR c.team_id=u.team_id)",
+        )
+        .bind(&digest)
+        .fetch_optional(pool)
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+        .ok_or(StatusCode::UNAUTHORIZED)?;
     Ok(Identity {
         team,
         admin,
+        user,
         handle,
         slug,
         digest,
@@ -128,31 +132,48 @@ async fn page(
             .into_response());
     }
     let who = identity(&s.pool, &headers).await?;
-    let observe=sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT FROM crew_observers o JOIN team_users u ON u.id=o.user_id WHERE u.team_id=$1 AND u.handle=$2)")
-        .bind(who.team).bind(&who.handle).fetch_one(&s.pool).await.map_err(|_|StatusCode::SERVICE_UNAVAILABLE)?;
-    let users = sqlx::query_as::<_, (Uuid, String, String, bool)>(
+    let owner = who.admin.is_none().then_some(who.user);
+    let observe = who.admin.is_some()
+        && sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT FROM crew_observers WHERE user_id=$1)",
+        )
+        .bind(who.user)
+        .fetch_one(&s.pool)
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let subscriptions=sqlx::query_scalar::<_,serde_json::Value>(
+        "SELECT jsonb_build_object('agent',a.name,'chat',s.session,
+          'filters',jsonb_agg(jsonb_build_object('project',s.project,'area',s.area) ORDER BY s.project,s.area),
+          'unread',(SELECT count(*) FROM crew_updates u WHERE u.agent_id=s.agent_id AND u.session=s.session))
+         FROM crew_subscriptions s JOIN agents a ON a.id=s.agent_id
+         WHERE a.team_id=$1 AND ($2 OR a.owner_id=$3)
+         GROUP BY a.name,s.agent_id,s.session ORDER BY a.name,s.session")
+        .bind(who.team).bind(observe).bind(who.user)
+        .fetch_all(&s.pool).await.map_err(|_|StatusCode::SERVICE_UNAVAILABLE)?;
+    let users = sqlx::query_as::<_, (Uuid, String, String, bool,bool)>(
         "SELECT u.id,u.handle,u.display_name,
          EXISTS(SELECT 1 FROM admin_tokens c WHERE c.owner_id=u.id
-         AND c.team_id=u.team_id AND c.revoked_at IS NULL)
-         FROM team_users u WHERE u.team_id=$1 ORDER BY lower(u.display_name),u.handle",
+         AND c.team_id=u.team_id AND c.revoked_at IS NULL),
+         EXISTS(SELECT FROM panel_access p WHERE p.owner_id=u.id)
+         FROM team_users u WHERE u.team_id=$1 AND ($2::uuid IS NULL OR u.id=$2) ORDER BY lower(u.display_name),u.handle",
     )
-    .bind(who.team)
+    .bind(who.team).bind(owner)
     .fetch_all(&s.pool)
     .await
     .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     let agents = sqlx::query_as::<_, (Option<Uuid>, String, bool)>(
-        "SELECT owner_id,name,disabled_at IS NOT NULL FROM agents WHERE team_id=$1 ORDER BY name",
+        "SELECT owner_id,name,disabled_at IS NOT NULL FROM agents WHERE team_id=$1 AND ($2::uuid IS NULL OR owner_id=$2) ORDER BY name",
     )
-    .bind(who.team)
+    .bind(who.team).bind(owner)
     .fetch_all(&s.pool)
     .await
     .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    let keys = admin::list_tokens(&s.pool, who.team)
+    let keys = admin::visible_tokens(&s.pool, who.team, owner)
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     let users: Vec<_> = users
         .into_iter()
-        .map(|(id, handle, name, admin)| json!({"id":id,"handle":handle,"name":name,"admin":admin}))
+        .map(|(id, handle, name, admin,access)| json!({"access":access,"id":id,"handle":handle,"name":name,"admin":admin}))
         .collect();
     let agents: Vec<_> = agents
         .into_iter()
@@ -160,8 +181,8 @@ async fn page(
         .collect();
     let keys: Vec<_> = keys.into_iter().filter(|k| !k.revoked).collect();
     Ok(Json(json!({
-        "observe":observe, "team": who.slug, "me": who.handle, "csrf": who.csrf,
-        "users": users, "agents": agents, "keys": keys
+        "personal":owner.is_some(),"observe":observe, "team": who.slug, "me": who.handle, "csrf": who.csrf,
+        "users": users, "agents": agents, "keys": keys, "subscriptions":subscriptions
     }))
     .into_response())
 }
@@ -175,6 +196,10 @@ enum Action {
         key: String,
     },
     Logout,
+    Access {
+        owner: Uuid,
+        enable: bool,
+    },
     User {
         handle: String,
         name: String,
@@ -230,26 +255,38 @@ async fn update(
         if s.limiter.check("login").is_err() {
             return Err(StatusCode::TOO_MANY_REQUESTS);
         }
-        let ctx = admin::resolve_admin(pool, &key)
-            .await
-            .map_err(problem)?
-            .ok_or(StatusCode::UNAUTHORIZED)?;
         let session = random();
         sqlx::query("DELETE FROM panel_sessions WHERE expires_at<=now()")
             .execute(pool)
             .await
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-        let result = sqlx::query(
-            "INSERT INTO panel_sessions(digest,credential)
+        let result = if key.starts_with("acsu_") {
+            sqlx::query(
+                "INSERT INTO panel_sessions(digest,member_access)
+             SELECT $1,id FROM panel_access WHERE digest=$2",
+            )
+            .bind(hash_token(&session))
+            .bind(hash_token(&key))
+            .execute(pool)
+            .await
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+        } else {
+            let ctx = admin::resolve_admin(pool, &key)
+                .await
+                .map_err(problem)?
+                .ok_or(StatusCode::UNAUTHORIZED)?;
+            sqlx::query(
+                "INSERT INTO panel_sessions(digest,credential)
          SELECT $1,id  FROM admin_tokens
          WHERE id=$2
          AND revoked_at IS NULL  AND owner_id IS NOT NULL AND team_id IS NOT NULL",
-        )
-        .bind(hash_token(&session))
-        .bind(ctx.id)
-        .execute(pool)
-        .await
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+            )
+            .bind(hash_token(&session))
+            .bind(ctx.id)
+            .execute(pool)
+            .await
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+        };
         if result.rows_affected() != 1 {
             return Err(StatusCode::UNAUTHORIZED);
         }
@@ -259,9 +296,58 @@ async fn update(
     if headers.get("x-crew-csrf").and_then(|x| x.to_str().ok()) != Some(&who.csrf) {
         return Err(StatusCode::FORBIDDEN);
     }
-    let actor = Actor::Admin(who.admin);
+    let actor = match who.admin {
+        Some(id) => Actor::Admin(id),
+        None if matches!(
+            op,
+            Action::Issue { .. } | Action::Replace { .. } | Action::Revoke { .. } | Action::Logout
+        ) =>
+        {
+            Actor::Member(who.user)
+        }
+        None => return Err(StatusCode::FORBIDDEN),
+    };
     let team = who.team;
     match op {
+        Action::Access { owner, enable } => {
+            let mut tx = pool
+                .begin()
+                .await
+                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+            let key = enable.then(|| format!("acsu_{}", random()));
+            let changed=if let Some(key)=&key {
+                sqlx::query("INSERT INTO panel_access(owner_id,digest)
+                 SELECT id,$3 FROM team_users WHERE id=$1 AND team_id=$2 ON CONFLICT(owner_id) DO NOTHING")
+                  .bind(owner).bind(team).bind(hash_token(key)).execute(&mut *tx).await
+            } else {
+                sqlx::query("DELETE FROM panel_access p USING team_users u
+                  WHERE u.id=p.owner_id AND u.id=$1 AND u.team_id=$2")
+                  .bind(owner).bind(team).execute(&mut *tx).await
+            }.map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+            if changed.rows_affected() != 1 {
+                return Err(StatusCode::CONFLICT);
+            }
+            admin::audit(
+                &mut tx,
+                actor,
+                if enable {
+                    "panel.grant"
+                } else {
+                    "panel.revoke"
+                },
+                Some(team),
+                Some(owner),
+                json!({}),
+            )
+            .await
+            .map_err(problem)?;
+            tx.commit()
+                .await
+                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+            if enable {
+                return Ok(Json(json!({"key":key})).into_response());
+            }
+        }
         Action::Coordinate { command } => {
             return Ok(
                 Json(crate::coordination::run(pool, team, &who.handle, command).await?)

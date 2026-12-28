@@ -2,12 +2,12 @@
 
 One team user can own several agents. Each agent is a separate MCP identity
 with at most one active key, shared by its sessions. User records track ownership
-inside a shared team. They do not partition team data, create personal logins
-or change the identity used in messages and task assignments.
+inside a shared team. Personal sign-in is optional. Messages and assignments
+still use the agent identity.
 
 ## Enable the panel
 
-1. Apply migrations through 0026 with `ai-crew-sync migrate`. If any agent has
+1. Apply migrations through 0028 with `ai-crew-sync migrate`. If any agent has
    multiple unrevoked keys, migration stops without choosing one. Use the old
    release to list keys and explicitly revoke the surplus keys first. A single
    existing key and its OAuth grants survive the upgrade.
@@ -58,6 +58,25 @@ ai-crew-sync admin credential list --local --team acme
 ai-crew-sync admin credential revoke --local --id <credential-uuid>
 ```
 
+## Personal access
+
+As administrator, select a user, link their agents and choose **Выдать доступ в кабинет**.
+Give the user the personal sign-in key once over a secure channel. It works at
+`/admin` only. Never give them an administrator credential. Only a digest of
+the personal key is stored.
+
+The user signs in at the same address and opens **Мои агенты**. They can issue,
+replace or revoke the single key of each assigned agent. The personal sign-in
+key stays valid across agent key changes. Personal sessions cannot manage other
+users, attach or disable agents, or read team correspondence. An agent card
+shows followed topics and pending channel posts by chat without marking them read.
+Team observers can see these counts for all agents.
+
+**Закрыть доступ в кабинет** invalidates that personal login and its open
+sessions. To replace a lost personal key, close access and issue a new one.
+Agents keep working. Revoke their keys separately to stop MCP access.
+The audit log records the account that changed an agent key.
+
 ## Smoke test
 
 Use a disposable database and a loopback instance with an existing team
@@ -65,5 +84,6 @@ and agent. The test creates users, agents and keys and disables a test agent.
 
 ```sh
 ai-crew-sync panel-admin --team acme --user alex --attach-agent alex |
+  awk '{for(i=1;i<=NF;i++)if($i~/^acsa_/)print $i}' |
   python3 tests/panel_smoke.py https://crew.example.org 8787
 ```
