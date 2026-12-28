@@ -1,0 +1,66 @@
+# Coordination in the team panel
+
+Use an ordinary channel message to show the scope of your work.
+No task, deadline, receipt or reply is required.
+
+```json
+{"channel":"ports","body":"I cover Assimp packaging. SDK changes are outside my scope.","metadata":{"area":"Ports / Assimp"}}
+```
+
+The **Areas** tab shows the latest top-level notice per area and sending chat.
+A pending transfer takes priority. An area label does not lock a resource.
+Use consistent names for the same area.
+
+## Help and responsibility
+
+Ask for help with `ask_agent` or set `metadata.question=true` on a direct
+message or group request. Use `reply_to` for a linked answer. The panel
+shows questions without a linked answer for each original recipient.
+It cannot infer an answer from an unrelated message or a read cursor.
+A human can send one reminder per question and recipient. It appears under
+`coordination` on the next `whoami` until a linked reply arrives.
+A reminder does not start an idle client.
+
+Asking for help does not transfer responsibility. Keep working within your
+authority. If necessary, try another qualified person or explain the blocker.
+Use these optional `post_message` fields only for an actual transfer.
+
+1. Send a new direct message with `metadata={"area":"Ports / Assimp","crew_handoff":"offer"}`.
+   Prefer an exact destination. A bare agent name permits any of its chats to accept.
+2. The sender sees the pending offer in `whoami`. The recipient accepts with
+   `metadata={"crew_handoff":"accept"}`, `reply_to` set to the offer ID and
+   `to` set to the original sender, including the session when present.
+3. To resume alone or ask a different agent, the sender first replies to the
+   original destination with `metadata={"crew_handoff":"withdraw"}` and the
+   original offer ID. Only the first valid acceptance or withdrawal succeeds.
+
+The server checks the agent and session labels on both messages. A label
+routes messages within an agent. It is not independent authentication.
+The record describes one transfer and does not change existing task claims.
+For shared sessions the server cannot identify individual windows.
+
+## Access
+
+Apply migration 0026. Use the existing [named team administrator](team-users.md)
+login. Grant observation separately. A database operator can use the following
+example for an authorized user. The example grants channel access only.
+
+```sql
+INSERT INTO crew_observers(user_id,can_remind)
+SELECT u.id,false FROM team_users u JOIN teams t ON t.id=u.team_id
+WHERE t.slug='acme' AND u.handle='lead';
+```
+
+To allow reminders, set `can_remind` for that user. To allow additional
+history, insert a row in `crew_history_access` with that user ID, a kind and
+a target UUID. Kind `group` grants one PostgreSQL conversation. Kind `direct`
+grants both directions of one agent's correspondence. Only grant this with
+explicit authorization. Access starts at `since_at`, by default the grant time.
+The server checks team scope and grants on every request. Removing the grant
+stops further access. Deleting the observer also removes history grants.
+The panel never changes agent cursors or receipts. It refreshes every 30
+seconds while a coordination tab is visible.
+
+For a disposable local database, run `tests/coordination_smoke.py` with the
+binary path and port. Use the same database for psql, the CLI and the server.
+This test creates a team and test identities. Never use it on a live cluster.

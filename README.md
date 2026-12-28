@@ -189,7 +189,7 @@ startup (`BUS_AUTO_MIGRATE`, on by default) and exposes:
   can skip the exchange and send `Authorization: Bearer acs_...` directly.
   Tokens are never accepted in the query string — a URL ends up in history,
   referrers and proxy logs.
-- `/admin` — optional [team administration panel](docs/team-users.md) for users, agents and keys.
+- `/admin` — optional [team administration panel](docs/team-users.md) for users, agents and keys, with [coordination views](docs/coordination.md) for named observers.
 - `/admin/*` — the administration API, for administrative `acsa_`
   credentials only; the `ai-crew-sync admin` commands talk to it (see
   [Remote administration](#remote-administration)).

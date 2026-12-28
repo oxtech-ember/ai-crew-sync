@@ -119,11 +119,17 @@ async fn page(
         );
         return Ok((
             [(header::CONTENT_SECURITY_POLICY, policy)],
-            Html(include_str!("panel.html").replace("{{nonce}}", &nonce)),
+            Html(
+                include_str!("panel.html")
+                    .replace("/* coordination */", include_str!("coordination.js"))
+                    .replace("{{nonce}}", &nonce),
+            ),
         )
             .into_response());
     }
     let who = identity(&s.pool, &headers).await?;
+    let observe=sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT FROM crew_observers o JOIN team_users u ON u.id=o.user_id WHERE u.team_id=$1 AND u.handle=$2)")
+        .bind(who.team).bind(&who.handle).fetch_one(&s.pool).await.map_err(|_|StatusCode::SERVICE_UNAVAILABLE)?;
     let users = sqlx::query_as::<_, (Uuid, String, String, bool)>(
         "SELECT u.id,u.handle,u.display_name,
          EXISTS(SELECT 1 FROM admin_tokens c WHERE c.owner_id=u.id
@@ -154,7 +160,7 @@ async fn page(
         .collect();
     let keys: Vec<_> = keys.into_iter().filter(|k| !k.revoked).collect();
     Ok(Json(json!({
-        "team": who.slug, "me": who.handle, "csrf": who.csrf,
+        "observe":observe, "team": who.slug, "me": who.handle, "csrf": who.csrf,
         "users": users, "agents": agents, "keys": keys
     }))
     .into_response())
@@ -162,6 +168,9 @@ async fn page(
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 enum Action {
+    Coordinate {
+        command: crate::coordination::Command,
+    },
     Login {
         key: String,
     },
@@ -253,6 +262,12 @@ async fn update(
     let actor = Actor::Admin(who.admin);
     let team = who.team;
     match op {
+        Action::Coordinate { command } => {
+            return Ok(
+                Json(crate::coordination::run(pool, team, &who.handle, command).await?)
+                    .into_response(),
+            );
+        }
         Action::Login { .. } => unreachable!(),
         Action::Logout => {
             sqlx::query("DELETE FROM panel_sessions WHERE digest=$1")

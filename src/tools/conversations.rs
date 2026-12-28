@@ -121,7 +121,7 @@ pub struct SendConversationMessageArgs {
     /// Message id this replies to.
     #[serde(default)]
     pub reply_to: Option<String>,
-    /// Structured pointers — ids, flags, short labels. Not a document.
+    /// Optional area of responsibility. Set question=true only when each recipient should reply.
     #[serde(default)]
     pub metadata: Option<serde_json::Value>,
 }

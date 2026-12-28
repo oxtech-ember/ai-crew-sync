@@ -75,7 +75,10 @@ pub struct PostMessageArgs {
     /// ID of the original message. Set the destination separately.
     #[serde(default)]
     pub reply_to: Option<i64>,
-    /// Optional structured payload attached to the message (any JSON object).
+    /// Optional metadata. Set area to describe your scope. Set question=true only to request a reply.
+    /// For a direct transfer use area and crew_handoff=offer. You remain responsible until the
+    /// recipient replies with crew_handoff=accept. To keep the work or ask another agent,
+    /// first send crew_handoff=withdraw to the original destination with reply_to set to the offer ID.
     #[serde(default)]
     #[schemars(schema_with = "crate::model::any_json_schema")]
     pub metadata: Option<serde_json::Value>,
@@ -146,7 +149,7 @@ fn timeout_suggestion(
         "ask_agent again with resume_message_id={question_id} (it does not re-send the question)"
     );
     let stored = format!(
-        "{to} has not answered within {timeout}s. Your question (message {question_id}) is \
+        "You still own the problem. Continue within your authority or ask another qualified agent. If blocked, report what you tried and what is missing. {to} has not answered within {timeout}s. Your question (message {question_id}) is \
          stored and stays in their inbox"
     );
     let live = recipient.windows.iter().filter(|w| w.online).count();
@@ -163,7 +166,7 @@ fn timeout_suggestion(
     if online.is_empty() {
         return format!(
             "{stored}, but no window of theirs is connected: nothing is reading it now. Do \
-             other work and check read_messages later, or {resume} once list_sessions shows \
+             what you can now. Check read_messages later, or {resume} once list_sessions shows \
              them online.{reach}"
         );
     }
@@ -186,7 +189,7 @@ fn timeout_suggestion(
         return format!(
             "{stored}. {} is connected but its model is {}; it announces a wake mechanism \
              ({}), which may start a turn for your question.{last} {resume}, or do other \
-             work and check read_messages later.{reach}",
+             work on the problem and check read_messages later.{reach}",
             w.address, w.attention.state, w.attention.wake,
         );
     }
@@ -194,7 +197,7 @@ fn timeout_suggestion(
     format!(
         "{stored}, but {} is connected with its model {} and announces no way to be woken: \
          the question will likely wait until its human starts a turn. Do not wait in a \
-         loop: do other work (or leave the work as a task) and check read_messages later.\
+         loop. Continue solving the problem and check read_messages later.\
          {reach}",
         w.address, w.attention.state,
     )

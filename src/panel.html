@@ -414,6 +414,12 @@
           padding: 20px;
         }
       }
+      .crew-bar { display:flex; gap:10px; flex-wrap:wrap; align-items:center; margin:12px 0 }
+      .crew-bar label { flex:1 1 150px; min-width:0 }
+      .crew-row {padding:18px 22px; margin:14px 0; display:grid; gap:8px; overflow-wrap:anywhere; justify-items:start}
+      .crew-row>* {min-width:0; max-width:100%}
+      .crew-body { white-space:pre-wrap }
+      #coord header {flex-wrap:wrap}
     </style>
   </head>
   <body>
@@ -460,6 +466,23 @@
         <button class="primary">Войти</button>
       </form>
       <section id="panel" hidden>
+      <div id="crewTabs" class="crew-bar" hidden>
+       <button data-page="people" class="primary">Пользователи</button><button data-page="groups">Группы</button>
+       <button data-page="feed">Переписка</button><button data-page="waits">Вопросы</button><button data-page="areas">Зоны ответственности</button>
+      </div>
+      <section id="coord" hidden>
+       <header><h1 id="crewTitle"></h1><div class="crew-bar"><button id="due"></button><button id="refreshCoord">Обновить</button></div></header>
+       <form class="crew-bar" id="filters" method="post" autocomplete="off">
+        <label>Группа<select name="room" id="room"></select></label>
+        <label>Агент<input name="agent"></label><label>Чат<input name="chat"></label>
+        <label>С даты<input name="since" type="date"></label>
+        <label>Область<input name="area"></label>
+        <input name="ref" type="hidden">
+        <button class="primary">Найти</button><button type="button" id="clearFeed">Сбросить</button>
+       </form>
+       <div id="rows"></div>
+      </section>
+      <div id="people">
         <header>
           <div>
             <h1>Пользователи</h1>
@@ -479,6 +502,7 @@
           </aside>
           <section class="card detail" id="detail"></section>
         </div>
+      </div>
       </section>
     </main>
     <div id="notice" role="status" hidden></div>
@@ -525,6 +549,7 @@
         timer = setTimeout(() => ($("notice").hidden = true), 4500);
       }
       function signOut() {
+        resetCoord();
         model = null;
         selected = null;
         $("modal").close();
@@ -556,6 +581,7 @@
                 : "Сеанс завершён. Войдите снова.",
             );
           }
+          if(data?.op==="coordinate" && res.status===409)throw Error("Состояние изменилось. Обновите данные.");
           throw Error(
             {
               400: "Проверьте значения полей.",
@@ -575,6 +601,7 @@
         const data = await api();
         if (!data) return;
         model = data;
+        $("crewTabs").hidden=!model.observe;
         selected =
           selected || model.users.find((u) => u.handle === model.me)?.id || model.users[0]?.id;
         $("login").hidden = true;
@@ -863,6 +890,7 @@
       window.addEventListener("pageshow", (e) => {
         if (e.persisted) location.reload();
       });
+      /* coordination */
       load().catch((e) => {
         signOut();
         notice(e.message);

@@ -441,6 +441,8 @@ pub async fn post_message(
     .fetch_one(&mut *tx)
     .await?;
 
+    crate::coordination::handoff(&mut tx, id, &metadata).await?;
+
     for att in &input.attachments {
         super::attachments::insert_for_message(&mut tx, auth.team_id, id, auth.agent_id, att)
             .await?;

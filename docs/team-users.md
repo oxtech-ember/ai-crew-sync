@@ -7,7 +7,7 @@ or change the identity used in messages and task assignments.
 
 ## Enable the panel
 
-1. Apply migrations through 0025 with `ai-crew-sync migrate`. If any agent has
+1. Apply migrations through 0026 with `ai-crew-sync migrate`. If any agent has
    multiple unrevoked keys, migration stops without choosing one. Use the old
    release to list keys and explicitly revoke the surplus keys first. A single
    existing key and its OAuth grants survive the upgrade.

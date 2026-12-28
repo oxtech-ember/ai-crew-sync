@@ -31,6 +31,12 @@ pub const INSTRUCTIONS: &str = r#"
 A user can have several agents on a team. One agent can serve many chats.
 Start with whoami. The client can identify each chat automatically.
 A null session means shared.
+When announcing who works on what, use post_message with metadata.area.
+Set metadata.question=true only for a request that needs an answer. Reply with reply_to.
+Check coordination in whoami. Announcements need no task or acknowledgement.
+You still own the problem after asking for help. Continue within your authority, try another
+person or report a concrete blocker. Do not wait indefinitely or claim a handoff
+until the addressed recipient explicitly accepts. Withdraw before redirecting.
 Only clients that manage separate session credentials need register_session.
 
 Use list_agents to find agents and list_sessions for chat addresses.
@@ -154,7 +160,7 @@ fn conversation_id(meta: &rmcp::model::RequestMetaObject) -> Option<(&'static st
 #[tool_router(router = core_router, vis = "pub")]
 impl Bus {
     #[tool(
-        description = "Start here. Check your agent, team, chat session, unread inbox count and \
+        description = "Start here. Check coordination notices, your agent, team, chat session, unread inbox count and \
                        claimed tasks. A null session means this chat shares an inbox with other \
                        unlabelled chats."
     )]

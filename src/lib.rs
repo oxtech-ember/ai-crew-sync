@@ -31,6 +31,7 @@ pub mod codex;
 #[cfg(unix)]
 pub mod codex_wake;
 pub mod context;
+mod coordination;
 pub mod dashboard;
 pub mod error;
 pub mod events;

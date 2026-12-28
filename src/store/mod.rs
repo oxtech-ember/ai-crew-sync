@@ -182,6 +182,7 @@ pub async fn whoami(pool: &PgPool, auth: &AuthCtx) -> BusResult<WhoAmI> {
 
     Ok(WhoAmI {
         diagnostics: None,
+        coordination: crate::coordination::notices(pool, auth).await?,
         agent: auth.agent_name.clone(),
         agent_id: auth.agent_id.to_string(),
         team: auth.team_slug.clone(),
