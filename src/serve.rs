@@ -527,6 +527,7 @@ pub fn build_router(pool: PgPool, opts: &ServeOptions, ct: CancellationToken) ->
 
 pub async fn run(pool: PgPool, opts: ServeOptions) -> anyhow::Result<()> {
     let ct = CancellationToken::new();
+    crate::mattermost::start(pool.clone());
     let app = build_router(pool, &opts, ct.child_token());
 
     let listener = tokio::net::TcpListener::bind(&opts.bind)

@@ -181,3 +181,66 @@ for source in ("openai/session", "com.anthropic/session"):
         mcp("review", "subscriptions", chat, action="unfollow", **field)
     assert not mcp("review", "subscriptions", chat, action="list")["filters"]
     print(source, "chat isolation, deduplication, inbox and subscription hints")
+
+# Opt in only on a disposable instance configured for this loopback stub.
+if os.getenv("BUS_MATTERMOST_URL") == "http://127.0.0.1:19274":
+    import http.server
+    import threading
+    import time
+
+    posts = {}
+    dm = uuid.uuid4().hex
+
+    class Bot(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def respond(self, data):
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(json.dumps(data).encode())
+
+        def do_GET(self):
+            if self.path == "/api/v4/users/me/channels":
+                self.respond([{"id": dm, "type": "D"}])
+            else:
+                self.respond({"posts": posts if dm in self.path else {}})
+
+        def do_POST(self):
+            data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            assert self.path == "/api/v4/posts" and data["channel_id"] == dm
+            assert "build/phone" in data["message"]
+            self.respond({"id": dm})
+
+    def post(key, text, root="", user="owner"):
+        posts[key] = dict(id=dm + key, channel_id=dm, root_id=root, user_id=user,
+                          message=text, type="", delete_at=0)
+
+    def until(check):
+        for _ in range(24):
+            if check():
+                return
+            time.sleep(.5)
+        raise AssertionError("Mattermost sync timed out")
+
+    with http.server.HTTPServer(("127.0.0.1", 19274), Bot) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        sql(f"UPDATE agents SET owner_id='{uid}' WHERE team_id='{team}' AND name='build'")
+        link = request("/admin", {"op":"mattermost", "disconnect":False}, headers)
+        post("link", link["command"])
+        until(lambda: request("/admin?data=1", None, headers)["linked"])
+        question = mcp("build", "notify_user", "phone", message="Ready?", type="question")
+        post("outside", "unrelated")
+        post("wrong", "wrong user", dm, "someone")
+        post("reply", "yes", dm)
+        until(lambda: mcp("build", "whoami", "phone")["unread_direct_messages"])
+        time.sleep(5.5)  # a repeated delivery of the same post
+        inbox = dict(scope="inbox", only_new=False)
+        msgs = mcp("build", "read_messages", "phone", **inbox)["messages"]
+        assert [(m["from"],m["body"],m["reply_to"]) for m in msgs] == [
+            ("human:lead","yes",question["message"]["id"])]
+        assert not mcp("build", "read_messages", "other", **inbox)["messages"]
+        request("/admin", {"op":"mattermost", "disconnect":True}, headers)
+        mcp("build", "notify_user", "phone", message="Ready?", refused=True)
+        server.shutdown()
+        print("Mattermost link, private thread, sender, chat isolation, deduplication and unlink passed")

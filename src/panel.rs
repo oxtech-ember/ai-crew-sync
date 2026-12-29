@@ -162,7 +162,7 @@ async fn page(
     .await
     .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     let agents = sqlx::query_as::<_, (Option<Uuid>, String, bool)>(
-        "SELECT owner_id,name,disabled_at IS NOT NULL FROM agents WHERE team_id=$1 AND ($2::uuid IS NULL OR owner_id=$2) ORDER BY name",
+        "SELECT owner_id,name,disabled_at IS NOT NULL FROM agents WHERE team_id=$1 AND name NOT LIKE 'human:%' AND ($2::uuid IS NULL OR owner_id=$2) ORDER BY name",
     )
     .bind(who.team).bind(owner)
     .fetch_all(&s.pool)
@@ -179,9 +179,14 @@ async fn page(
         .into_iter()
         .map(|(owner, name, disabled)| json!({"owner":owner,"name":name,"disabled":disabled}))
         .collect();
+    let linked: bool = sqlx::query_scalar("SELECT EXISTS(SELECT FROM mm_links WHERE owner_id=$1)")
+        .bind(who.user)
+        .fetch_one(&s.pool)
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     let keys: Vec<_> = keys.into_iter().filter(|k| !k.revoked).collect();
     Ok(Json(json!({
-        "personal":owner.is_some(),"observe":observe, "team": who.slug, "me": who.handle, "csrf": who.csrf,
+        "mm":crate::mattermost::bot().is_some(),"linked":linked,"personal":owner.is_some(),"observe":observe, "team": who.slug, "me": who.handle, "csrf": who.csrf,
         "users": users, "agents": agents, "keys": keys, "subscriptions":subscriptions
     }))
     .into_response())
@@ -189,6 +194,9 @@ async fn page(
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 enum Action {
+    Mattermost {
+        disconnect: bool,
+    },
     Coordinate {
         command: crate::coordination::Command,
     },
@@ -300,7 +308,11 @@ async fn update(
         Some(id) => Actor::Admin(id),
         None if matches!(
             op,
-            Action::Issue { .. } | Action::Replace { .. } | Action::Revoke { .. } | Action::Logout
+            Action::Mattermost { .. }
+                | Action::Issue { .. }
+                | Action::Replace { .. }
+                | Action::Revoke { .. }
+                | Action::Logout
         ) =>
         {
             Actor::Member(who.user)
@@ -309,6 +321,11 @@ async fn update(
     };
     let team = who.team;
     match op {
+        Action::Mattermost { disconnect } => {
+            return Ok(
+                Json(crate::mattermost::action(pool, who.user, disconnect).await?).into_response(),
+            );
+        }
         Action::Access { owner, enable } => {
             let mut tx = pool
                 .begin()

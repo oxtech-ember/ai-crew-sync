@@ -484,7 +484,7 @@
           Crew Sync <small id="mode">Управление доступом</small>
         </div>
         <div class="row" id="identity" hidden>
-          <span id="myName"></span><button id="exit">Выйти</button>
+          <span id="myName"></span><button hidden id="mm"></button><button id="exit">Выйти</button>
         </div>
       </div>
     </nav>
@@ -669,6 +669,8 @@
           selected || model.users.find((u) => u.handle === model.me)?.id || model.users[0]?.id;
         $("login").hidden = true;
         $("panel").hidden = $("identity").hidden = false;
+        $("mm").hidden = !model.mm;
+        $("mm").textContent = model.linked ? "Отключить Mattermost" : "Подключить Mattermost";
         $("myName").textContent = model.team + " / " + model.me;
         $("stats").textContent =
           (model.personal ? "" : "Учётных записей: " + model.users.length + "  ·  ") + "Агентов: " +
@@ -1023,6 +1025,14 @@
         } finally {
           busy = false;
         }
+      };
+      $("mm").onclick = async () => {
+        if (model.linked && !confirm("Отключить Mattermost? Ответы в старых ветках перестанут поступать.")) return;
+        try {
+          const data = await api({op:"mattermost",disconnect:model.linked});
+          if (data?.command) prompt("Скопируйте команду и отправьте её личным сообщением @crew в течение 5 минут. Через несколько секунд обновите страницу.",data.command);
+          await load();
+        } catch(e) {notice(e.message)}
       };
       $("exit").onclick = async () => {
         try {

@@ -1077,3 +1077,71 @@ pub async fn pending(pool: &PgPool, a: &AuthCtx) -> BusResult<(bool, bool)> {
         EXISTS(SELECT FROM crew_updates WHERE agent_id=$1 AND session=$2)")
         .bind(a.agent_id).bind(&a.session).bind(cursor_scope("inbox",&a.session)).fetch_one(pool).await?)
 }
+
+/// The reserved address is also usable by clients with a cached tool list.
+pub async fn notify_owner(
+    pool: &PgPool,
+    auth: &AuthCtx,
+    body: &str,
+    kind: &str,
+) -> BusResult<PostMessageResult> {
+    let bot =
+        crate::mattermost::bot().ok_or_else(|| BusError::invalid("Mattermost is disabled"))?;
+    let label = match kind {
+        "info" => "Сообщение",
+        "question" => "Вопрос",
+        "blocker" => "Нужна помощь",
+        _ => return Err(BusError::invalid("Use info, question or blocker")),
+    };
+    if auth.session.is_empty() || body.trim().is_empty() || body.len() > 12000 {
+        return Err(BusError::invalid(
+            "A named chat and 1–12000 bytes of text are required",
+        ));
+    }
+    let project = super::presence::labels_of(pool, auth)
+        .await?
+        .0
+        .filter(|name| !name.is_empty())
+        .map(|name| format!(" / {name}"))
+        .unwrap_or_default();
+    let mut tx = pool.begin().await?;
+    super::sessions::guard(&mut tx, auth).await?;
+    let (link,channel,handle):(Uuid,String,String)=sqlx::query_as("SELECT l.id,l.channel,u.handle FROM agents a JOIN team_users u ON u.id=a.owner_id
+      JOIN mm_links l ON l.owner_id=u.id WHERE a.id=$1 AND a.team_id=$2 AND a.disabled_at IS NULL FOR SHARE OF a,l")
+      .bind(auth.agent_id).bind(auth.team_id).fetch_optional(&mut *tx).await?.ok_or_else(||BusError::invalid("The agent owner must link Mattermost in the personal panel"))?;
+    let name = format!("human:{handle}");
+    let person: Uuid = sqlx::query_scalar(
+        "INSERT INTO agents(team_id,name,disabled_at) VALUES($1,$2,now())
+       ON CONFLICT(team_id,name) DO UPDATE SET name=excluded.name RETURNING id",
+    )
+    .bind(auth.team_id)
+    .bind(&name)
+    .fetch_one(&mut *tx)
+    .await?;
+    let id:i64=sqlx::query_scalar("INSERT INTO messages(team_id,sender_agent_id,sender_session,recipient_agent_id,body,metadata) VALUES($1,$2,$3,$4,$5,$6) RETURNING id")
+      .bind(auth.team_id).bind(auth.agent_id).bind(&auth.session).bind(person).bind(body).bind(serde_json::json!({"type":kind})).fetch_one(&mut *tx).await?;
+    let row: MessageRow = sqlx::query_as(AssertSqlSafe(format!("{MESSAGE_SELECT} WHERE m.id=$1")))
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await?;
+    let root = bot
+        .send(
+            &channel,
+            &format!(
+                "**{label} · {}{}**\n`{}/{}`\n\n{body}\n\n_Ответьте в ветке этого сообщения._",
+                auth.team_slug, project, auth.agent_name, auth.session
+            ),
+        )
+        .await?;
+    sqlx::query("INSERT INTO mm_threads(root,link_id,question) VALUES($1,$2,$3)")
+        .bind(root)
+        .bind(link)
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(PostMessageResult {
+        message: row.into(),
+        delivered_to: vec![name],
+    })
+}

@@ -36,6 +36,7 @@ pub mod dashboard;
 pub mod error;
 pub mod events;
 pub mod hook;
+mod mattermost;
 pub mod model;
 mod oauth;
 mod panel;

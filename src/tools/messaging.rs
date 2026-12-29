@@ -13,6 +13,14 @@ use crate::{
     store::{agent_id_by_name, messaging},
 };
 
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct NotifyArgs {
+    /// Text for your agent's owner. Do not include secrets.
+    message: String,
+    /// info, question or blocker. Defaults to info.
+    #[serde(rename = "type")]
+    kind: Option<String>,
+}
 const ASK_DEFAULT_TIMEOUT_SECS: i64 = 45;
 const ASK_MAX_TIMEOUT_SECS: i64 = 55;
 
@@ -250,6 +258,25 @@ impl Bus {
     }
 
     #[tool(
+        description = "Send your owner a private Mattermost message. Thread replies return to this chat via read_messages. Use this for human input, including replies to human: senders."
+    )]
+    async fn notify_user(
+        &self,
+        ctx: RequestContext<rmcp::RoleServer>,
+        Parameters(args): Parameters<NotifyArgs>,
+    ) -> Result<Json<PostMessageResult>, ErrorData> {
+        let auth = auth_of(&ctx)?;
+        Ok(Json(
+            messaging::notify_owner(
+                &self.db,
+                &auth,
+                &args.message,
+                args.kind.as_deref().unwrap_or("info"),
+            )
+            .await?,
+        ))
+    }
+    #[tool(
         description = "Send to one chat with to=agent/session, all chats of an agent with \
                        to=agent, or a team channel with channel. For a direct reply, use \
                        from/from_session when available and set reply_to to the message ID."
@@ -261,6 +288,20 @@ impl Bus {
     ) -> Result<Json<PostMessageResult>, ErrorData> {
         let auth = auth_of(&ctx)?;
         let raw = args.attachments.unwrap_or_default();
+        if args.to.as_deref() == Some("@owner") {
+            if args.channel.is_some() || args.reply_to.is_some() || args.announce || !raw.is_empty()
+            {
+                return Err(crate::error::BusError::invalid("Use @owner with text only").into());
+            }
+            let kind = args
+                .metadata
+                .as_ref()
+                .and_then(|m| m["type"].as_str())
+                .unwrap_or("info");
+            return Ok(Json(
+                messaging::notify_owner(&self.db, &auth, &args.body, kind).await?,
+            ));
+        }
         if raw.len() > 8 {
             return Err(
                 crate::error::BusError::invalid("a message carries at most 8 attachments").into(),
