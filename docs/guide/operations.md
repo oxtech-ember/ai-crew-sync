@@ -4,9 +4,9 @@
 
 ## Upgrading
 
-**Breaking MCP change.** Update the CLI, proxy and plugin together with the server. Reconnect clients and refresh their tool lists. The default catalogue has ten tools. Enable `BUS_FULL_TOOLS=true` for tasks, notes, files, locks and group management.
+**Breaking MCP change.** Update the CLI, proxy and plugin together with the server. Reconnect clients and refresh their tool lists. The nine core tools cover chat coordination. Set BUS_MODULES=locks or choose a comma-separated list of locks, tasks, notes, files and groups. Modules control discovery. Team permissions still apply. Use attach_file with message_id after posting if files is enabled.
 
-Use `find_recipient` for agents and chats. New messages require a destination. Ask once with `post_message(question=true)`, then use `wait_for_updates(question_id=message.id)`. Reply with `body` and `reply_to`. A direct message has one read position across inbox and all.
+Use `find_recipient` for agents and chats. New messages require a destination. Ask once with `post_message(question=true)`, then use `wait_for_updates(message_id=message.id)`. Reply with `body` and `reply_to`. A direct message has one read position across inbox and all.
 
 **The server.** Migrations add to the schema rather than rewrite it, so a
 rolling restart is safe and the previous release can usually run against a

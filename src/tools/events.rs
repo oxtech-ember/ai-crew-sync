@@ -45,8 +45,8 @@ impl WaitKind {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct WaitArgs {
-    /// Wait only for the reply to your direct question. Use message.id from post_message.
-    pub question_id: Option<i64>,
+    /// Use message.id from a direct question, handoff offer or question to your owner.
+    pub message_id: Option<i64>,
     /// Seconds to wait, 5-55 (default 25). Up to 1800 through `ai-crew-sync mcp proxy`.
     #[serde(default)]
     pub timeout_seconds: Option<i64>,
@@ -223,7 +223,7 @@ async fn describe(pool: &PgPool, event: &BusEvent) -> Option<WaitEvent> {
 
 fn suggestion_for(events: &[WaitEvent], unread: i64, in_scope: i64, read_with: &str) -> String {
     if events.iter().any(|e| e.kind == "subscription") {
-        "Fetch new posts with subscriptions(action=read).".into()
+        "Call read_messages for new posts.".into()
     } else if events.iter().any(|e| e.kind == "message") || in_scope > 0 {
         format!("Call {read_with} to fetch the new messages.")
     } else if unread > 0 {
@@ -339,7 +339,7 @@ fn push_overflow(events: &mut Vec<WaitEvent>, replay: &Replay) {
 #[tool_router(router = events_router, vis = "pub")]
 impl Bus {
     #[tool(
-        description = "Wait once for new events or pass question_id to get a linked answer, even if it already arrived. Repeat with the same ID to wait longer without sending again. For direct messages use scope=inbox and kinds=[\"message\"], then call read_messages. Add subscriptions=true for followed posts. Do not call it in a loop: each call costs a turn."
+        description = "Wait for direct messages and followed posts. Pass message_id to wait for a reply to your question, human request or handoff offer. Reuse the same ID after timeout."
     )]
     async fn wait_for_updates(
         &self,
@@ -351,7 +351,7 @@ impl Bus {
             .timeout_seconds
             .unwrap_or(DEFAULT_TIMEOUT_SECS)
             .clamp(5, MAX_TIMEOUT_SECS);
-        if let Some(id) = args.question_id {
+        if let Some(id) = args.message_id {
             if args.kinds.is_some()
                 || args.scope.is_some()
                 || args.subscriptions
@@ -359,11 +359,21 @@ impl Bus {
                 || args.since.is_some()
             {
                 return Err(crate::error::BusError::invalid(
-                    "Use question_id with timeout_seconds only",
+                    "Use message_id with timeout_seconds only",
                 )
                 .into());
             }
             return self.wait_for_answer(&auth, id, timeout).await;
+        }
+        let mut args = args;
+        if args.scope.is_none()
+            && args.kinds.is_none()
+            && !args.all_channels
+            && args.since.is_none()
+        {
+            args.kinds = Some(vec![WaitKind::Message]);
+            args.scope = Some("inbox".into());
+            args.subscriptions = true;
         }
         let kind_filter: Option<Vec<String>> = args
             .kinds
@@ -590,7 +600,7 @@ impl Bus {
         let read_with = scope.read_with();
         let woke = !events.is_empty();
         Ok(Json(WaitResult {
-            question_id: None,
+            message_id: None,
             answer: None,
             recipient: None,
             woke,
@@ -608,19 +618,10 @@ impl Bus {
 }
 
 // The recipient object already contains the observed state of each chat.
-fn timeout_suggestion(id: i64, recipient: &crate::model::RecipientState) -> String {
-    let reachable = recipient.windows.iter().any(|w| {
-        w.online
-            && (matches!(w.attention.state.as_str(), "attending" | "waiting")
-                || (w.attention.wake != "unknown"
-                    && w.attention.last_wake.as_deref() != Some("failed")))
-    });
-    let next = if reachable {
-        "You can wait again with the same question_id."
-    } else {
-        "Continue your work and check your inbox later."
-    };
-    format!("Question {id} is stored. No reply yet. You still own the problem. {next}")
+fn timeout_suggestion(id: i64) -> String {
+    format!(
+        "No reply to message {id} yet. You still own the problem. Wait again with the same message_id or continue working."
+    )
 }
 
 impl Bus {
@@ -663,7 +664,8 @@ impl Bus {
         )
         .await?;
         let mut events = Vec::new();
-        if answer.is_some() {
+        if let Some(reply) = &answer {
+            messaging::mark_answer(&self.db, auth, reply.id).await?;
             events.push(WaitEvent {
                 kind: "message".into(),
                 summary: format!("Reply to question {id}"),
@@ -673,11 +675,11 @@ impl Bus {
             .wait_result(auth, &Scope::Inbox, None, events, None)
             .await?;
         result.0.suggestion = if answer.is_some() {
-            "Use read_messages with scope=inbox to mark the reply read.".into()
+            "Reply received. Call read_messages for remaining unread messages.".into()
         } else {
-            timeout_suggestion(id, &recipient)
+            timeout_suggestion(id)
         };
-        result.0.question_id = Some(id);
+        result.0.message_id = Some(id);
         result.0.answer = answer;
         result.0.recipient = Some(recipient);
         Ok(result)

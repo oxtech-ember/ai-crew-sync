@@ -75,21 +75,25 @@ team = sql(f"SELECT id FROM teams WHERE slug='{slug}'")
 uid = sql(f"SELECT id FROM team_users WHERE team_id='{team}' AND handle='lead'")
 sql(f"INSERT INTO crew_observers VALUES ('{uid}',true)")
 
-compact = os.getenv("BUS_FULL_TOOLS","false") != "true"
+modules = os.getenv("BUS_MODULES","")
 catalogue = request("/mcp", {"id":1, "method":"tools/list","jsonrpc":"2.0","params":{}},
                     {"Authorization":"Bearer "+keys["build"],"Accept":"application/json, text/event-stream"})
 tools = {t["name"]:t for t in catalogue["result"]["tools"]}
-core = {"whoami","heartbeat","find_recipient","list_channels","post_message","read_messages",
+core = {"whoami","find_recipient","list_channels","post_message","read_messages",
         "search_messages","notify_user","subscriptions","wait_for_updates"}
-assert (set(tools) == core if compact else core <= set(tools))
+assert core <= set(tools) and all("outputSchema" not in tools[k] for k in core)
+assert set(tools["wait_for_updates"]["inputSchema"]["properties"]) == {"message_id","timeout_seconds"}
+if modules in ("","locks"):
+    assert set(tools)-core == ({"acquire_lock","release_lock","list_locks"} if modules else set())
 assert not {"ask_agent","list_sessions","list_agents"}.intersection(tools)
 offline = mcp("build","find_recipient",agent="review")["sessions"]
 assert len(offline)==1 and offline[0]["address"]=="review" and not offline[0]["exact"]
 assert all(tools[n]["annotations"]["openWorldHint"] for n in ("post_message","notify_user"))
 identity = mcp("build","whoami")
-assert ("agent_id" in identity) == (not compact)
+assert ("agent_id" in identity) == bool(modules)
 print("MCP tools",len(tools),"catalogue bytes",len(json.dumps(tools)),"whoami bytes",len(json.dumps(identity)))
 mcp("build", "create_channel", name="general")
+mcp("build","post_message",channel="general",question=True,body="Who?",refused=True)
 announcement = mcp("build", "post_message", channel="general", body="Building ports", area="Ports")
 comment = mcp("review", "post_message", reply_to=announcement["message"]["id"], body="Noted")
 assert comment["message"]["channel"] == "general"
@@ -105,6 +109,7 @@ assert not mcp("review", "whoami", "other").get("coordination")
 info = mcp("review", "whoami")
 assert len(info["coordination"]) == 1 and info["unread_direct_messages"] == 1
 mcp("review", "post_message", channel="general", reply_to=int(ref), body="Private", refused=True)
+older=mcp("review","post_message",to="build/alpha",body="Earlier")["message"]
 reply = mcp("review", "post_message", reply_to=int(ref), body="Verified")["message"]
 assert reply["to_session"] == "alpha" and reply["channel"] is None
 assert not panel()["waits"] and not mcp("review", "whoami").get("coordination")
@@ -114,8 +119,9 @@ print("Panel grants, area notices, exact reminders and replies passed")
 
 unseen = mcp("build", "post_message", to="review/unseen", body="Ready?", question=True)
 assert unseen["warning"]
-answer = mcp("build","wait_for_updates", question_id=int(ref), timeout_seconds=5)
+answer = mcp("build","wait_for_updates", message_id=int(ref), timeout_seconds=5)
 assert answer["answer"]["id"] == reply["id"]
+assert [m["id"] for m in mcp("build","read_messages")["messages"]]==[older["id"],reply["id"]]
 cli("team", "capability", "--team", slug, "--conversations", "on")
 cid = mcp("build", "create_conversation", title="Ports", private=True, invite=["review/alpha"])["id"]
 mcp("review", "join_conversation", conversation_id=cid)
@@ -175,6 +181,8 @@ mcp("review", "post_message", to="build/alpha", reply_to=second, body="Taking AB
     metadata={"crew_handoff": "accept"})
 assert panel(filters={"ref": str(second)})["messages"][-1]["responsible"] == "review"
 assert not mcp("build", "whoami").get("coordination")
+accepted=mcp("build","wait_for_updates",message_id=second,timeout_seconds=5)
+assert accepted["answer"]["body"]=="Taking ABI"
 print("Ownership retained on silence and plain reply, withdrawn and explicitly accepted")
 
 for source in ("openai/session", "com.anthropic/session"):
@@ -188,17 +196,16 @@ for source in ("openai/session", "com.anthropic/session"):
     mcp("build", "post_message", to="review/" + me["session"], body="Question", metadata={"area": "ABI"})
     assert not mcp("review", "whoami", chat)["subscription_updates"]
     mcp("build", "post_message", channel="general", body="Change", metadata={"project": "SDK", "area": "ABI"})
-    mcp("review", "subscriptions", chat, action="list", hint="New posts")
+    mcp("review", "subscriptions", chat, action="list", hint="New messages")
     subscriptions = request("/admin?data=1", None, headers)["subscriptions"]
     assert [(s["chat"], s["unread"]) for s in subscriptions] == [(me["session"], 1)]
     assert mcp("review", "whoami", chat)["subscription_updates"]
     assert not mcp("review", "whoami", other)["subscription_updates"]
-    wake = mcp("review", "wait_for_updates", chat, subscriptions=True, scope="inbox", kinds=["message"])
-    assert any(event["kind"] == "subscription" for event in wake["events"])
-    updates = mcp("review", "subscriptions", chat, action="read", hint="Unread inbox")
-    assert [m["body"] for m in updates["messages"]] == ["Change"]
-    assert not mcp("review", "whoami", chat)["subscription_updates"]
-    assert len(mcp("review", "read_messages", chat, scope="inbox")["messages"]) == 1
+    wake=mcp("review","wait_for_updates",chat,timeout_seconds=5)
+    assert wake["events"]
+    updates=mcp("review","read_messages",chat)
+    assert [m["body"] for m in updates["messages"]]==["Question","Change"]
+    assert not mcp("review","read_messages",chat)["messages"]
     for field in ({"project": "SDK"}, {"area": "ABI"}):
         mcp("review", "subscriptions", chat, action="unfollow", **field)
     assert not mcp("review", "subscriptions", chat, action="list")["filters"]
@@ -257,7 +264,10 @@ if os.getenv("BUS_MATTERMOST_URL") == "http://127.0.0.1:19274":
         post("wrong", "wrong user", dm, "someone")
         post("reply", "yes", dm)
         until(lambda: mcp("build", "whoami", "phone")["unread_direct_messages"])
-        time.sleep(5.5)  # a repeated delivery of the same post
+        def wait(q):
+            return mcp("build","wait_for_updates","phone",message_id=q["message"]["id"],timeout_seconds=6)["answer"]["body"]
+        assert wait(question)=="yes"
+        assert not mcp("build","read_messages","phone")["messages"]
         inbox = dict(scope="inbox", only_new=False)
         msgs = mcp("build", "read_messages", "phone", **inbox)["messages"]
         assert [(m["from"],m["body"],m["reply_to"]) for m in msgs] == [
@@ -265,9 +275,11 @@ if os.getenv("BUS_MATTERMOST_URL") == "http://127.0.0.1:19274":
         assert not mcp("build", "read_messages", "other", **inbox)["messages"]
         # An ordinary reply to the person reaches Mattermost too.
         before = len(sent)
-        back = mcp("build", "post_message", "phone", body="Thanks",
+        back = mcp("build", "post_message", "phone", body="Again?",question=True,
                    reply_to=msgs[0]["id"])
         assert back["message"]["reply_to"] == msgs[0]["id"] and len(sent) == before + 1
+        post("second","again",dm)
+        assert wait(back)=="again"
         assert sent[-1]["root_id"] == dm and "root_id" not in sent[0]
         mcp("build", "post_message", "other", reply_to=msgs[0]["id"], body="Wrong chat", refused=True)
         mcp("build", "post_message", "phone", to="human:other", body="Hi", refused=True)

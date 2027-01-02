@@ -3,6 +3,8 @@
 
 Arguments, when the user gives any: <task-key | next> [lease minutes, default 15]
 
+Requires tasks. If unavailable, tell me and stop.
+
 Take a task from the crew bus queue so nobody else does the same work.
 
 Input: the user's request, in their words

@@ -90,14 +90,17 @@ pub enum ClientCmd {
         reply_to: Option<i64>,
         #[arg(long)]
         question: bool,
-        /// Attach a file (repeatable). Max 8 files, 256 KiB each.
-        #[arg(long)]
-        file: Vec<std::path::PathBuf>,
     },
-    /// Attach a file to a task.
+    /// Attach a file to a message or task.
     Attach {
-        /// Task key.
-        task: String,
+        #[arg(
+            long,
+            required_unless_present = "message_id",
+            conflicts_with = "message_id"
+        )]
+        task: Option<String>,
+        #[arg(long)]
+        message_id: Option<i64>,
         #[arg(long)]
         file: std::path::PathBuf,
         #[arg(long)]
@@ -110,9 +113,9 @@ pub enum ClientCmd {
         #[arg(long)]
         out: Option<std::path::PathBuf>,
     },
-    /// Read messages ("all", "inbox", or a channel name).
+    /// Read new direct messages and subscriptions, or select inbox, all or a channel.
     Read {
-        #[arg(long, default_value = "all")]
+        #[arg(long, default_value = "new")]
         scope: String,
         /// Re-read history instead of only unread messages.
         #[arg(long)]
@@ -197,7 +200,7 @@ pub enum ClientCmd {
     /// Block until something happens on the bus (or the timeout passes).
     Wait {
         #[arg(long)]
-        question_id: Option<i64>,
+        message_id: Option<i64>,
         #[arg(long)]
         timeout_seconds: Option<i64>,
         /// Restrict to kinds: message, task, lock, note.

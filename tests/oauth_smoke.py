@@ -67,10 +67,8 @@ def check_tool_help(token):
     tools = {t["name"]: t for t in mcp_result(token, "tools/list", {})["tools"]}
     assert "register_session" not in tools  # callable, not offered to a model
     assert "find_recipient" in tools
-    assert "question_id" in tools["wait_for_updates"]["inputSchema"]["properties"]
-    fields = tools["whoami"]["outputSchema"]["properties"]
-    for name in ("session", "session_source", "thread_id_present", "diagnostics"):
-        assert fields[name]["description"], name
+    assert "message_id" in tools["wait_for_updates"]["inputSchema"]["properties"]
+    assert "outputSchema" not in tools["whoami"]
     print(client_name, len(tools), "tools, chat routing and session fields OK")
 
 

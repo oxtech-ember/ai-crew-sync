@@ -38,8 +38,7 @@ pub struct GetAttachmentArgs {
 #[tool_router(router = attachments_router, vis = "pub")]
 impl Bus {
     #[tool(
-        description = "Add a file up to 256 KiB to a task or a message you sent. Use \
-                       post_message to send a new message with files."
+        description = "Add a file up to 256 KiB to a task or a message you sent. Pass message_id from post_message."
     )]
     async fn attach_file(
         &self,

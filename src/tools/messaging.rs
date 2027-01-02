@@ -27,7 +27,7 @@ fn default_true() -> bool {
     true
 }
 fn default_scope() -> String {
-    "all".into()
+    "new".into()
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -78,10 +78,6 @@ pub struct PostMessageArgs {
     #[serde(default)]
     #[schemars(schema_with = "crate::model::any_json_schema")]
     pub metadata: Option<serde_json::Value>,
-    /// Small files to ship with the message (diffs, logs, configs). Max 8
-    /// files, 256 KiB each (decoded).
-    #[serde(default)]
-    pub attachments: Option<Vec<AttachmentInput>>,
 }
 
 /// Fold the named arguments into `metadata`, where the bus and older clients
@@ -113,19 +109,9 @@ pub(super) fn with_labels(
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
-pub struct AttachmentInput {
-    pub filename: String,
-    /// MIME type; defaults to application/octet-stream.
-    #[serde(default)]
-    pub content_type: Option<String>,
-    /// File content, base64-encoded.
-    pub data_base64: String,
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ReadMessagesArgs {
-    /// inbox for direct messages, a channel name for one channel, or all for both (default).
+    /// Default new: unread direct messages and followed posts. Use inbox for direct messages, a channel name for one channel or all for the full feed.
     #[serde(default = "default_scope")]
     pub scope: String,
     /// When true (the default) return only messages you have not read yet and
@@ -187,7 +173,7 @@ impl Bus {
     }
 
     #[tool(
-        description = "Send your owner, a person, a private Mattermost message. Starts a new thread. Reply in an existing thread with post_message and reply_to. Replies arrive in read_messages."
+        description = "Send your owner, a person, a private message via their configured channel. Starts a new thread. Reply in an existing thread with post_message and reply_to. Replies arrive in read_messages."
     )]
     async fn notify_user(
         &self,
@@ -208,7 +194,7 @@ impl Bus {
         ))
     }
     #[tool(
-        description = "Send a message to one chat (to=agent/session), to all chats of an agent (to=agent) or to a team channel (channel). Reply with body and reply_to only. Human replies go to the original Mattermost thread. For a direct question set question=true. Pass message.id as question_id to wait_for_updates."
+        description = "Send a message to one chat (to=agent/session), to all chats of an agent (to=agent) or to a team channel (channel). Reply with body and reply_to only. Human replies go to the original conversation. For a direct question set question=true. Pass message.id as message_id to wait_for_updates."
     )]
     async fn post_message(
         &self,
@@ -216,7 +202,6 @@ impl Bus {
         Parameters(args): Parameters<PostMessageArgs>,
     ) -> Result<Json<PostMessageResult>, ErrorData> {
         let auth = auth_of(&ctx)?;
-        let raw = args.attachments.unwrap_or_default();
         let metadata = with_labels(
             args.metadata,
             [
@@ -226,17 +211,6 @@ impl Bus {
                 ("crew_handoff", args.handoff.map(Into::into)),
             ],
         )?;
-        if raw.len() > 8 {
-            return Err(
-                crate::error::BusError::invalid("a message carries at most 8 attachments").into(),
-            );
-        }
-        let attachments = raw
-            .into_iter()
-            .map(|a| {
-                crate::store::attachments::decode_input(&a.filename, a.content_type, &a.data_base64)
-            })
-            .collect::<Result<Vec<_>, _>>()?;
         let input = messaging::PostInput {
             channel: args.channel,
             to: args.to,
@@ -244,13 +218,12 @@ impl Bus {
             body: args.body,
             reply_to: args.reply_to,
             metadata,
-            attachments,
         };
         Ok(Json(messaging::post_message(&self.db, &auth, input).await?))
     }
 
     #[tool(
-        description = "Read new messages and mark them read for this chat. Use scope=inbox for direct messages only. Set only_new=false to see recent history without marking it read."
+        description = "Read and mark new direct messages and followed posts for this chat. Use scope=inbox for direct messages only. Set only_new=false to see recent history without marking it read."
     )]
     async fn read_messages(
         &self,

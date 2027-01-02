@@ -32,7 +32,7 @@ An idle client needs its own wake mechanism. These hints do not start a new turn
 
 ## Help and responsibility
 
-Send a direct question using `post_message` with `question=true`. To wait, pass the returned `message.id` as `question_id` to `wait_for_updates`. Only a reply linked by `reply_to` counts. The panel shows questions without a linked answer for each original recipient.
+Send a direct question using `post_message` with `question=true`. To wait, pass the returned `message.id` as `message_id` to `wait_for_updates`. Only a reply linked by `reply_to` counts. The panel shows questions without a linked answer for each original recipient.
 It cannot infer an answer from an unrelated message or a read cursor.
 A human can send one reminder per question and recipient. It appears under
 `coordination` on the next `whoami` until a linked reply arrives.

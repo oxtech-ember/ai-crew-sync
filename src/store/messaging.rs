@@ -280,9 +280,6 @@ pub struct PostInput {
     pub body: String,
     pub reply_to: Option<i64>,
     pub metadata: Option<serde_json::Value>,
-    /// Already decoded and size-checked; inserted in the same transaction as
-    /// the message so readers never see the message without its files.
-    pub attachments: Vec<super::attachments::NewAttachment>,
 }
 
 pub async fn post_message(
@@ -327,22 +324,23 @@ pub async fn post_message(
         )
         .await?;
     }
+    if input.channel.is_some() && metadata["question"] == true {
+        return Err(BusError::invalid(
+            "Send a question to an agent or chat, not a channel",
+        ));
+    }
     if let Some(to) = input
         .to
         .as_deref()
         .map(str::trim)
         .filter(|v| v.starts_with(HUMAN_PREFIX))
     {
-        if input.channel.is_some()
-            || input.announce
-            || !input.attachments.is_empty()
-            || metadata.get("crew_handoff").is_some()
-        {
+        if input.channel.is_some() || input.announce || metadata.get("crew_handoff").is_some() {
             return Err(BusError::invalid("Human replies are text only"));
         }
-        let id = input
-            .reply_to
-            .ok_or_else(|| BusError::invalid("Use notify_user for a new Mattermost thread"))?;
+        let id = input.reply_to.ok_or_else(|| {
+            BusError::invalid("Use notify_user for a new conversation with your owner")
+        })?;
         let kind = if metadata["question"] == true {
             "question"
         } else {
@@ -417,8 +415,6 @@ pub async fn post_message(
         }
     };
 
-    // Message + attachments commit together, so the NOTIFY that wakes
-    // teammates only fires once everything is readable.
     let mut tx = pool.begin().await?;
     // And a window that was resumed away cannot post as the session that
     // replaced it: the check shares this transaction.
@@ -449,11 +445,6 @@ pub async fn post_message(
     .await?;
 
     crate::coordination::handoff(&mut tx, id, &metadata).await?;
-
-    for att in &input.attachments {
-        super::attachments::insert_for_message(&mut tx, auth.team_id, id, auth.agent_id, att)
-            .await?;
-    }
 
     let row: MessageRow =
         sqlx::query_as(AssertSqlSafe(format!("{MESSAGE_SELECT} WHERE m.id = $1")))
@@ -592,6 +583,8 @@ pub async fn find_answer(
              AND m.recipient_agent_id = $2
              AND m.id > $3
              AND m.reply_to = $3
+             AND (m.metadata->>'crew_handoff' IN ('accept','decline')
+                  OR NOT EXISTS(SELECT FROM messages WHERE id=$3 AND metadata->>'crew_handoff'='offer'))
              AND (m.recipient_session IS NULL OR m.recipient_session = $4)
              AND ($5::text IS NULL OR COALESCE(m.sender_session, '') = $5)
            ORDER BY m.id
@@ -607,6 +600,22 @@ pub async fn find_answer(
     Ok(row.map(Into::into))
 }
 
+/// Do not skip an older unread message when returning a linked answer.
+pub async fn mark_answer(pool: &PgPool, auth: &AuthCtx, id: i64) -> BusResult<()> {
+    let mut tx = pool.begin().await?;
+    super::sessions::guard(&mut tx, auth).await?;
+    sqlx::query("INSERT INTO read_cursors(agent_id,scope,last_message_id)
+      SELECT $1::uuid,$3::text,$4::bigint WHERE NOT EXISTS (
+        SELECT FROM messages WHERE recipient_agent_id=$1 AND (recipient_session IS NULL OR recipient_session=$2)
+          AND id>COALESCE((SELECT last_message_id FROM read_cursors WHERE agent_id=$1 AND scope=$3),0) AND id<$4)
+      AND NOT EXISTS(SELECT FROM crew_updates WHERE agent_id=$1 AND session=$2 AND id<$4)
+      ON CONFLICT(agent_id,scope) DO UPDATE SET last_message_id=excluded.last_message_id,updated_at=now()
+      WHERE read_cursors.last_message_id<excluded.last_message_id")
+      .bind(auth.agent_id).bind(&auth.session).bind(Scope::Inbox.cursor_key_for(auth,false)).bind(id).execute(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
 /// Only the originating chat can wait for a question. Resolve the address from storage.
 pub async fn question_target(
     pool: &PgPool,
@@ -617,7 +626,7 @@ pub async fn question_target(
         r#"SELECT a.id, a.name, m.recipient_session
            FROM messages m JOIN agents a ON a.id=m.recipient_agent_id
            WHERE m.id=$1 AND m.team_id=$2 AND m.sender_agent_id=$3
-             AND COALESCE(m.sender_session,'')=$4 AND m.metadata @> '{"question":true}'"#,
+             AND COALESCE(m.sender_session,'')=$4 AND (m.metadata @> '{"question":true}' OR m.metadata->>'crew_handoff'='offer' OR (a.name LIKE 'human:%' AND m.metadata->>'type'='question'))"#,
     )
     .bind(id)
     .bind(auth.team_id)
@@ -625,7 +634,7 @@ pub async fn question_target(
     .bind(&auth.session)
     .fetch_optional(pool)
     .await?
-    .ok_or_else(|| BusError::invalid("Use the ID of a direct question sent by this session"))
+    .ok_or_else(|| BusError::invalid("Use the ID of a question or offer sent by this chat"))
 }
 
 // ---------------------------------------------------------------- reading --
@@ -697,7 +706,12 @@ pub async fn read_messages(
     auth: &AuthCtx,
     input: ReadInput,
 ) -> BusResult<MessageList> {
-    let scope = resolve_scope(pool, auth, &input.scope).await?;
+    let combined = input.scope == "new" && input.only_new && !input.all_sessions;
+    let scope = if input.scope == "new" {
+        Scope::Inbox
+    } else {
+        resolve_scope(pool, auth, &input.scope).await?
+    };
     let limit = input.limit.clamp(1, MAX_LIMIT);
     // Reading across sessions is a different view of a different set of
     // messages, so it keeps its own cursor rather than moving this session's.
@@ -764,11 +778,12 @@ pub async fn read_messages(
         Scope::Inbox => {
             sqlx::query_as(AssertSqlSafe(format!(
                 r#"{MESSAGE_SELECT}
-                   WHERE m.recipient_agent_id = $1
+                   WHERE (m.recipient_agent_id = $1
                      AND m.id > $2
                      AND ($4::bool
                           OR m.recipient_session IS NULL
-                          OR m.recipient_session = $5)
+                          OR m.recipient_session = $5))
+                     OR ($6::bool AND m.id IN (SELECT id FROM crew_updates WHERE agent_id=$1 AND session=$5))
                    ORDER BY m.id {order}
                    LIMIT $3"#
             )))
@@ -777,7 +792,7 @@ pub async fn read_messages(
             .bind(limit)
             .bind(session_filter)
             .bind(&auth.session)
-            .fetch_all(pool)
+            .bind(combined).fetch_all(pool)
             .await?
         }
         Scope::Channel { id, .. } => {
@@ -835,9 +850,19 @@ pub async fn read_messages(
         )
         .bind(auth.agent_id)
         .bind(vec![&cursor_key, &inbox_key])
-        .bind(vec![new_cursor, new_inbox])
+        .bind(vec![if combined{new_inbox}else{new_cursor}, new_inbox])
         .execute(&mut *tx)
         .await?;
+        if combined
+            && let Some(last) = messages
+                .iter()
+                .filter(|m| m.channel.is_some())
+                .map(|m| m.id)
+                .max()
+        {
+            sqlx::query("UPDATE crew_subscriptions SET last_id=greatest(last_id,$3) WHERE agent_id=$1 AND session=$2")
+          .bind(auth.agent_id).bind(&auth.session).bind(last).execute(&mut *tx).await?;
+        }
         tx.commit().await?;
     }
 
@@ -861,7 +886,11 @@ pub async fn read_messages(
 
     Ok(MessageList {
         messages,
-        scope: scope.label(),
+        scope: if combined {
+            "new".into()
+        } else {
+            scope.label()
+        },
         cursor: new_cursor,
         truncated,
     })
@@ -1157,8 +1186,6 @@ pub async fn notify_owner(
     kind: &str,
     reply_to: Option<i64>,
 ) -> BusResult<PostMessageResult> {
-    let bot =
-        crate::mattermost::bot().ok_or_else(|| BusError::invalid("Mattermost is disabled"))?;
     let label = match kind {
         "info" => "Сообщение",
         "question" => "Вопрос",
@@ -1179,9 +1206,8 @@ pub async fn notify_owner(
         .unwrap_or_default();
     let mut tx = pool.begin().await?;
     super::sessions::guard(&mut tx, auth).await?;
-    let (link,channel,handle):(Uuid,String,String)=sqlx::query_as("SELECT l.id,l.channel,u.handle FROM agents a JOIN team_users u ON u.id=a.owner_id
-      JOIN mm_links l ON l.owner_id=u.id WHERE a.id=$1 AND a.team_id=$2 AND a.disabled_at IS NULL FOR SHARE OF a,l")
-      .bind(auth.agent_id).bind(auth.team_id).fetch_optional(&mut *tx).await?.ok_or_else(||BusError::invalid("The agent owner must link Mattermost in the personal panel"))?;
+    let (owner,handle):(Uuid,String)=sqlx::query_as("SELECT u.id,u.handle FROM agents a JOIN team_users u ON u.id=a.owner_id WHERE a.id=$1 AND a.team_id=$2 AND a.disabled_at IS NULL FOR SHARE OF a")
+      .bind(auth.agent_id).bind(auth.team_id).fetch_optional(&mut *tx).await?.ok_or_else(||BusError::invalid("This agent needs an owner"))?;
     let name = format!("{HUMAN_PREFIX}{handle}");
     if to.is_some_and(|to| to != name) {
         return Err(BusError::invalid(format!(
@@ -1202,28 +1228,20 @@ pub async fn notify_owner(
         .bind(id)
         .fetch_one(&mut *tx)
         .await?;
-    // Replies reuse the route created by notify_user. Never reopen an unlinked thread.
-    let root: Option<String> = if let Some(parent) = reply_to {
-        Some(sqlx::query_scalar("SELECT t.root FROM mm_threads t JOIN messages m ON m.reply_to=t.question
-          WHERE t.link_id=$1 AND m.id=$2 AND m.mm_post IS NOT NULL AND m.recipient_agent_id=$3 AND m.recipient_session=$4")
-          .bind(link).bind(parent).bind(auth.agent_id).bind(&auth.session).fetch_optional(&mut *tx).await?
-          .ok_or_else(||BusError::invalid("Mattermost thread no longer linked"))?)
-    } else {
-        None
-    };
-    let text = format!(
-        "**{label} · {}{}**\n`{}/{}`\n\n{body}\n\n_Ответьте в ветке этого сообщения._",
-        auth.team_slug, project, auth.agent_name, auth.session
-    );
-    let post = bot.send(&channel, &text, root.as_deref()).await?;
-    if root.is_none() {
-        sqlx::query("INSERT INTO mm_threads(root,link_id,question) VALUES($1,$2,$3)")
-            .bind(post)
-            .bind(link)
-            .bind(id)
-            .execute(&mut *tx)
-            .await?;
-    }
+    crate::notifications::deliver(
+        &mut tx,
+        crate::notifications::Notice {
+            owner,
+            auth,
+            id,
+            reply_to,
+            label,
+            project: &project,
+            body,
+            question: kind == "question",
+        },
+    )
+    .await?;
     tx.commit().await?;
     Ok(PostMessageResult {
         message: row.into(),

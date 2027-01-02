@@ -141,6 +141,7 @@ services:
       BUS_BIND: 0.0.0.0:8787
       # Anti DNS-rebinding. "*" is fine behind a proxy that validates Host;
       # set your real hostname when the bus is exposed directly.
+      BUS_MODULES:
       BUS_ALLOWED_HOSTS: ${BUS_ALLOWED_HOSTS:-*}
       # Empty means "generate at startup": sessions end at restart and are not
       # shared between replicas. Set the same value everywhere in production.

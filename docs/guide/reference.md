@@ -121,11 +121,12 @@ ai-crew-sync client task claim refactor-auth
 ai-crew-sync client task done refactor-auth --result "merged in #421"
 ai-crew-sync client lock acquire deploy:staging --purpose "shipping 1.4.2"
 ai-crew-sync client lock release deploy:staging
-ai-crew-sync client send --channel dev --body "parser fix" --file fix.diff
+ai-crew-sync client send --channel dev --body "parser fix"
+ai-crew-sync client attach --message-id 42 --file fix.diff
 ai-crew-sync client attach fix-parser --file repro.log   # attach to a task
 ai-crew-sync client download 3 --out fix.diff            # fetch attachment by id
 ai-crew-sync client send --to marta --question --body "does staging run pg16?"
-ai-crew-sync client wait --question-id 42  # message.id
+ai-crew-sync client wait --message-id 42  # message.id
 ai-crew-sync client wait --timeout-seconds 55   # blocks until something happens
 ai-crew-sync client digest --hours 24           # summary for the standup
 ai-crew-sync client note set why-no-redis --scope api --value "..." --tags infra

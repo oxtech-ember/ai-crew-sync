@@ -29,9 +29,24 @@ use crate::{
 
 pub const INSTRUCTIONS: &str = include_str!("instructions.md");
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum Module {
+    Locks,
+    Tasks,
+    Notes,
+    Files,
+    Groups,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct WhoArgs {
+    project: Option<String>,
+    role: Option<String>,
+    activity: Option<String>,
+}
+
 const CORE: &[&str] = &[
     "whoami",
-    "heartbeat",
     "find_recipient",
     "list_channels",
     "post_message",
@@ -45,6 +60,7 @@ const CORE: &[&str] = &[
 /// Callable but not listed. Clients, proxies and wake adapters use these by
 /// name. In front of a model they only compete with the tools it needs.
 const UNLISTED: &[&str] = &[
+    "heartbeat",
     "register_session",
     "resume_session",
     "renew_session",
@@ -57,7 +73,6 @@ const UNLISTED: &[&str] = &[
 
 /// Tools that change nothing, not even a read position.
 const READ_ONLY: &[&str] = &[
-    "whoami",
     "team_digest",
     "list_channels",
     "search_messages",
@@ -68,7 +83,6 @@ const READ_ONLY: &[&str] = &[
     "list_notes",
     "search_notes",
     "list_locks",
-    "wait_for_updates",
     "get_attachment",
     "list_conversations",
     "read_conversation",
@@ -104,7 +118,7 @@ fn listed(tools: Vec<rmcp::model::Tool>) -> Vec<rmcp::model::Tool> {
 /// service factory.
 #[derive(Clone)]
 pub struct Bus {
-    pub(crate) full_tools: bool,
+    pub(crate) modules: Vec<Module>,
     pub db: PgPool,
     pub hub: EventHub,
     /// Where each conversation's bodies live. Postgres for everyone unless
@@ -142,7 +156,7 @@ impl Bus {
             hub,
             backends,
             tool_router,
-            full_tools: false,
+            modules: Vec::new(),
             seen: Default::default(),
         }
     }
@@ -205,19 +219,39 @@ fn conversation_id(meta: &rmcp::model::RequestMetaObject) -> Option<(&'static st
 #[tool_router(router = core_router, vis = "pub")]
 impl Bus {
     #[tool(
-        description = "Call this first. Shows your agent, team and chat, unread messages, unanswered questions, pending handoffs, reminders and claimed tasks."
+        description = "Call first. Optionally set project, role and activity for this chat. Shows your agent, team and chat, unread messages, unanswered questions, pending handoffs, reminders and claimed tasks."
     )]
     async fn whoami(
         &self,
+        Parameters(args): Parameters<WhoArgs>,
         ctx: RequestContext<rmcp::RoleServer>,
     ) -> Result<Json<WhoAmI>, ErrorData> {
         let (auth, source) = request_identity(&ctx)?;
+        if !auth.session.is_empty()
+            || args.project.is_some()
+            || args.role.is_some()
+            || args.activity.is_some()
+        {
+            store::presence::heartbeat(
+                &self.db,
+                &auth,
+                store::presence::HeartbeatInput {
+                    project: args.project,
+                    role: args.role,
+                    activity: args.activity,
+                    refresh_only: true,
+                    tool_activity: true,
+                    ..Default::default()
+                },
+            )
+            .await?;
+        }
         let mut me = store::whoami(&self.db, &auth).await?;
         me.diagnostics = diagnostics::inventory(&ctx, &auth);
-        if self.full_tools || me.diagnostics.is_some() {
+        if !self.modules.is_empty() || me.diagnostics.is_some() {
             me.thread_id_present = Some(ctx.meta.0.0.contains_key("threadId"));
         }
-        if !self.full_tools {
+        if self.modules.is_empty() {
             me.agent_id.clear();
             me.team_id.clear();
             me.session_identity = None;
@@ -386,8 +420,13 @@ impl ServerHandler for Bus {
                 .build(),
         );
         let mut instructions = INSTRUCTIONS.trim().to_string();
-        if self.full_tools {
-            instructions.push_str("\nUse tasks only for tracked work. Claim before starting and complete or release when done. Lock shared resources while changing them.");
+        if self.modules.contains(&Module::Locks) {
+            instructions.push_str("\nLock shared resources while changing them.");
+        }
+        if self.modules.contains(&Module::Tasks) {
+            instructions.push_str(
+                "\nClaim a tracked task before starting and complete or release it when done.",
+            );
         }
         info.instructions = Some(instructions);
         // The handshake names the real server, not the framework: rmcp's
@@ -415,35 +454,57 @@ impl ServerHandler for Bus {
         context: RequestContext<rmcp::RoleServer>,
     ) -> Result<rmcp::model::ListToolsResult, ErrorData> {
         self.seen.listed(&context);
-        let all = listed(self.tool_router.list_all());
-        if !self.full_tools {
-            return Ok(catalogue(
-                all.into_iter()
-                    .filter(|t| CORE.contains(&t.name.as_ref()))
-                    .collect(),
-            ));
-        }
-        let enabled = match auth_of(&context) {
-            Ok(auth) => store::conversations::capability_enabled(&self.db, &auth)
-                .await
-                .unwrap_or(false),
-            // No context to decide with: advertise the always-available
-            // tools rather than guessing a capability on.
-            Err(_) => false,
-        };
-        if enabled {
-            return Ok(catalogue(all));
-        }
-        let optional: std::collections::HashSet<String> = Self::conversations_router()
+        let mut tools: Vec<_> = self
+            .tool_router
             .list_all()
             .into_iter()
-            .map(|t| t.name.to_string())
+            .filter(|t| CORE.contains(&t.name.as_ref()))
             .collect();
-        Ok(catalogue(
-            all.into_iter()
-                .filter(|t| !optional.contains(t.name.as_ref()))
-                .collect(),
-        ))
+        for t in &mut tools {
+            t.output_schema = None;
+            if t.name == "wait_for_updates" {
+                let schema = std::sync::Arc::make_mut(&mut t.input_schema);
+                schema.remove("$defs");
+                if let Some(props) = schema
+                    .get_mut("properties")
+                    .and_then(serde_json::Value::as_object_mut)
+                {
+                    props.retain(|k, _| matches!(k.as_str(), "message_id" | "timeout_seconds"));
+                }
+            }
+        }
+        for module in &self.modules {
+            match module {
+                Module::Locks => tools.extend(Self::locks_router().list_all()),
+                Module::Tasks => {
+                    tools.extend(Self::tasks_router().list_all());
+                    tools.extend(
+                        Self::core_router()
+                            .list_all()
+                            .into_iter()
+                            .filter(|t| t.name == "team_digest"),
+                    );
+                }
+                Module::Notes => tools.extend(Self::notes_router().list_all()),
+                Module::Files => tools.extend(Self::attachments_router().list_all()),
+                Module::Groups => {
+                    tools.extend(
+                        Self::messaging_router()
+                            .list_all()
+                            .into_iter()
+                            .filter(|t| t.name == "create_channel"),
+                    );
+                    if let Ok(auth) = auth_of(&context)
+                        && store::conversations::capability_enabled(&self.db, &auth)
+                            .await
+                            .unwrap_or(false)
+                    {
+                        tools.extend(Self::conversations_router().list_all());
+                    }
+                }
+            }
+        }
+        Ok(catalogue(listed(tools)))
     }
 
     async fn call_tool(
@@ -453,6 +514,21 @@ impl ServerHandler for Bus {
     ) -> Result<rmcp::model::CallToolResponse, ErrorData> {
         self.seen.hint(&context).await;
         let auth = auth_of(&context).ok().filter(|_| request.name != "whoami");
+        if let Some(a) = &auth
+            && !a.session.is_empty()
+            && request.name != "heartbeat"
+        {
+            store::presence::heartbeat(
+                &self.db,
+                a,
+                store::presence::HeartbeatInput {
+                    refresh_only: true,
+                    tool_activity: true,
+                    ..Default::default()
+                },
+            )
+            .await?;
+        }
         let mut response = self
             .tool_router
             .call(rmcp::handler::server::tool::ToolCallContext::new(
@@ -463,17 +539,11 @@ impl ServerHandler for Bus {
         if let (Some(a), rmcp::model::CallToolResponse::Complete(result)) = (auth, &mut response)
             && result.is_error != Some(true)
             && let Ok((direct, posts)) = store::messaging::pending(&self.db, &a).await
+            && (direct || posts)
         {
-            if direct {
-                result.content.push(rmcp::model::ContentBlock::text(
-                    "Unread inbox. Use read_messages(scope=inbox).",
-                ));
-            }
-            if posts {
-                result.content.push(rmcp::model::ContentBlock::text(
-                    "New posts. Use subscriptions(action=read).",
-                ));
-            }
+            result.content.push(rmcp::model::ContentBlock::text(
+                "New messages. Call read_messages.",
+            ));
         }
         Ok(response)
     }

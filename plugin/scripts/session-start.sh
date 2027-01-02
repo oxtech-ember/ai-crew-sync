@@ -183,11 +183,10 @@ if dig:
     hours = os.environ.get("BUS_DIGEST_HOURS", "8")
     compact = json.dumps(dig, ensure_ascii=False, separators=(",", ":"))
     if len(compact) > 2500:
-        compact = compact[:2500] + "…(truncated — call team_digest for the full picture)"
+        compact = compact[:2500] + "…(truncated)"
     lines.append(f"- Team activity, last {hours}h (team_digest): {compact}")
 lines.append(
-    "- Conventions: announce your work with post_message and area, claim_task before you work on a "
-    "tracked task, and post_message with question=true when you need a teammate's reply. "
+    "- Conventions: announce your work with post_message and area. Use post_message with question=true when you need a teammate's reply. "
     "Address a specific window as 'agent/session' when the question is about work only that "
     "window can see."
 )

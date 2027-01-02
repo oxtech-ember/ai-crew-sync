@@ -1,19 +1,6 @@
 <!-- Generated from recipes/standup.md by `make recipes`; edit the recipe. -->
-# standup: Team standup summary from the bus (messages, tasks, presence)
+# standup: Summarize activity in a channel
 
-Arguments, when the user gives any: [hours, default 24]
+Arguments, when the user gives any: channel
 
-Produce a standup-style summary of team activity using the ai-crew-sync MCP tools.
-
-Steps:
-1. Call `team_digest` with `hours` = <the user's arguments> if a number was given, otherwise 24.
-2. Call `find_recipient` to see each chat and its current activity.
-3. Call `list_tasks` (open + in-progress) to see the state of the shared task queue.
-
-Then write a compact standup report grouped as:
-- **Done / shipped** (from digest activity and completed tasks)
-- **In progress** (claimed tasks, per agent, with staleness warnings if a lease looks expired)
-- **Blocked / needs attention** (blocked tasks, stale locks, unanswered questions in channels)
-- **Idle capacity** (online agents with no claimed task)
-
-Keep it short and factual; link task ids and channel names inline so items are actionable.
+Call read_messages with scope set to <the user's arguments> and only_new=false. Ask for the channel if missing. Summarize progress and blockers with message IDs.

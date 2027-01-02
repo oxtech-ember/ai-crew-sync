@@ -3,6 +3,8 @@
 
 Arguments, when the user gives any: [resource]
 
+Requires locks. If unavailable, tell me and stop.
+
 Release a lock on the crew bus.
 
 Input: the user's request, in their words

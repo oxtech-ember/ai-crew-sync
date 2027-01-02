@@ -1,4 +1,6 @@
 <!-- slash: description="Complete a task you hold and post a one-line result to the team" hint="<task-key> [result]" -->
+Requires tasks. If unavailable, tell me and stop.
+
 Finish a task on the crew bus.
 
 Input: {{input}}

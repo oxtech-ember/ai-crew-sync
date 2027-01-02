@@ -495,7 +495,7 @@ cuando pasa algo o se acaba el tiempo. El cliente tiene que permitir una
 llamada a herramienta tan larga; en Codex, con `tool_timeout_sec` en el
 servidor (ver `examples/codex-config.toml`).
 
-Cuando no se indica `question_id`, el resultado de
+Cuando no se indica `message_id`, el resultado de
 `wait_for_updates` lleva `resume_from`, su posición en el bus; pásalo como
 `since` y la siguiente espera informa enseguida de los cambios de tareas,
 locks y notas que ocurrieron entre medias (los mensajes nunca lo necesitaron:
@@ -821,7 +821,7 @@ Envía una pregunta una sola vez. Si la respuesta del servidor incluye `message.
 
 ```
 post_message {"to":"joaquin/market-data","body":"¿Está verde la suite?","question":true}
-wait_for_updates {"question_id":42}
+wait_for_updates {"message_id":42}
 ```
 
 El otro chat responde con `post_message {"body":"Sí","reply_to":42}`. La espera busca primero respuestas guardadas. Si vence el plazo, consulta `recipient` y `suggestion`. Solo el chat de origen puede volver a esperar con el mismo ID.

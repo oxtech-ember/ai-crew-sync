@@ -1,4 +1,6 @@
 <!-- slash: description="Read, write or search the team's shared notes (decisions, runbooks, deploy state)" hint="<key> [text] | find <query> | <scope>/<key> [text]" -->
+Requires notes. If unavailable, tell me and stop.
+
 Use the crew bus shared notes as the team's durable memory.
 
 Input: {{input}}

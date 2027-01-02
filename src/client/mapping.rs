@@ -61,28 +61,22 @@ pub fn to_call(cmd: &ClientCmd) -> anyhow::Result<Option<(&'static str, Value)>>
             announce,
             question,
             reply_to,
-            file,
-        } => {
-            let attachments = file
-                .iter()
-                .map(|p| attachment_json(p, None))
-                .collect::<anyhow::Result<Vec<_>>>()?;
-            (
-                "post_message",
-                json!({
-                    "channel": channel, "to": to, "body": body,
-                    "question": question, "announce": announce, "reply_to": reply_to,
-                    "attachments": if attachments.is_empty() { Value::Null } else { json!(attachments) }
-                }),
-            )
-        }
+        } => (
+            "post_message",
+            json!({
+                "channel": channel, "to": to, "body": body,
+                "question": question, "announce": announce, "reply_to": reply_to
+            }),
+        ),
         ClientCmd::Attach {
             task,
+            message_id,
             file,
             content_type,
         } => {
             let mut att = attachment_json(file, content_type.as_deref())?;
             att["task"] = json!(task);
+            att["message_id"] = json!(message_id);
             ("attach_file", att)
         }
         ClientCmd::Download { id, .. } => ("get_attachment", json!({"id": id})),
@@ -139,7 +133,7 @@ pub fn to_call(cmd: &ClientCmd) -> anyhow::Result<Option<(&'static str, Value)>>
             json!({"status": status, "mine_only": mine, "project_prefix": prefix, "cursor": cursor}),
         ),
         ClientCmd::Wait {
-            question_id,
+            message_id,
             timeout_seconds,
             kinds,
             all_channels,
@@ -147,7 +141,7 @@ pub fn to_call(cmd: &ClientCmd) -> anyhow::Result<Option<(&'static str, Value)>>
         } => (
             "wait_for_updates",
             json!({
-                "question_id":question_id,"timeout_seconds": timeout_seconds,
+                "message_id":message_id,"timeout_seconds": timeout_seconds,
                 "kinds": if kinds.is_empty() { Value::Null } else { json!(kinds) },
                 "all_channels": all_channels,
                 "scope": scope
@@ -252,7 +246,6 @@ mod tests {
                 announce: false,
                 question: false,
                 reply_to: None,
-                file: vec![],
             },
             ClientCmd::Read {
                 scope: "all".into(),
@@ -301,7 +294,7 @@ mod tests {
                 scope: None,
             }),
             ClientCmd::Wait {
-                question_id: None,
+                message_id: None,
                 timeout_seconds: None,
                 kinds: vec![],
                 all_channels: false,
@@ -337,7 +330,6 @@ mod tests {
             announce: false,
             question: false,
             reply_to: Some(7),
-            file: vec![],
         });
         assert_eq!(tool, "post_message");
         assert_eq!(args["to"], "marta");
@@ -382,7 +374,7 @@ mod tests {
     #[test]
     fn wait_omits_an_empty_kind_filter() {
         let (_, args) = mapped(ClientCmd::Wait {
-            question_id: None,
+            message_id: None,
             timeout_seconds: Some(30),
             kinds: vec![],
             all_channels: false,
@@ -395,7 +387,7 @@ mod tests {
         );
 
         let (_, args) = mapped(ClientCmd::Wait {
-            question_id: None,
+            message_id: None,
             timeout_seconds: None,
             kinds: vec!["message".into()],
             all_channels: false,

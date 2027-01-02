@@ -52,18 +52,27 @@ impl Bot {
             .await?)
     }
 
-    pub async fn send(&self, channel: &str, text: &str, root: Option<&str>) -> BusResult<String> {
+    pub async fn send(
+        &self,
+        channel: &str,
+        text: &str,
+        root: Option<&str>,
+    ) -> BusResult<(String, i64)> {
         let mut body = json!({"channel_id":channel,"message":text});
         if let Some(id) = root {
             body["root_id"] = json!(id);
         }
         let post = self.api("/posts", Some(body)).await.ok();
-        post.and_then(|p| p["id"].as_str().map(str::to_owned))
-            .ok_or_else(|| {
-                BusError::invalid(
-                    "Mattermost did not confirm delivery. Check the thread before retrying.",
-                )
-            })
+        post.and_then(|p| {
+            p["id"]
+                .as_str()
+                .map(|id| (id.to_owned(), p["create_at"].as_i64().unwrap_or(0)))
+        })
+        .ok_or_else(|| {
+            BusError::invalid(
+                "Mattermost did not confirm delivery. Check the thread before retrying.",
+            )
+        })
     }
 
     async fn receive(&self, db: &PgPool) -> anyhow::Result<()> {
@@ -135,10 +144,10 @@ impl Bot {
             }
             sqlx::query("INSERT INTO messages(team_id,sender_agent_id,recipient_agent_id,recipient_session,body,reply_to,mm_post)
               SELECT q.team_id,q.recipient_agent_id,q.sender_agent_id,q.sender_session,$4,q.id,$5
-              FROM mm_threads t JOIN mm_links l ON l.id=t.link_id JOIN messages q ON q.id=t.question
+              FROM (SELECT * FROM mm_threads WHERE root=$1 AND sent_ms<=$6 ORDER BY sent_ms DESC,question DESC LIMIT 1) t JOIN mm_links l ON l.id=t.link_id JOIN messages q ON q.id=t.question
               JOIN agents a ON a.id=q.sender_agent_id AND a.owner_id=l.owner_id AND a.disabled_at IS NULL
               WHERE t.root=$1 AND l.channel=$2 AND l.mm_user=$3 ON CONFLICT(mm_post) DO NOTHING")
-            .bind(root).bind(channel).bind(user).bind(body).bind(id).execute(db).await?;
+            .bind(root).bind(channel).bind(user).bind(body).bind(id).bind(p["create_at"].as_i64().unwrap_or(i64::MAX)).execute(db).await?;
         }
         sqlx::query("UPDATE mm_links SET since_ms=$2 WHERE channel=$1 AND since_ms=$3")
             .bind(channel)
@@ -188,4 +197,55 @@ pub async fn action(
     sqlx::query("INSERT INTO mm_codes(owner_id,digest) VALUES ($1,$2) ON CONFLICT(owner_id) DO UPDATE SET digest=excluded.digest,expires_at=excluded.expires_at")
         .bind(owner).bind(hash_token(&code)).execute(db).await.map_err(error)?;
     Ok(json!({"command":format!("link {code}")}))
+}
+
+pub(crate) async fn deliver(
+    tx: &mut sqlx::PgConnection,
+    notice: crate::notifications::Notice<'_>,
+) -> BusResult<()> {
+    let crate::notifications::Notice {
+        owner,
+        auth,
+        id,
+        reply_to,
+        label,
+        project,
+        body,
+        question,
+    } = notice;
+    let bot = bot().ok_or_else(|| BusError::invalid("No notification channel configured"))?;
+    let (link, channel): (Uuid, String) =
+        sqlx::query_as("SELECT id,channel FROM mm_links WHERE owner_id=$1 FOR SHARE")
+            .bind(owner)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(|| {
+                BusError::invalid(
+                    "The owner must link a notification channel in the personal panel",
+                )
+            })?;
+    // Replies reuse the route created by notify_user. Never reopen an unlinked thread.
+    let root: Option<String> = if let Some(parent) = reply_to {
+        Some(sqlx::query_scalar("SELECT t.root FROM mm_threads t JOIN messages m ON m.reply_to=t.question
+          WHERE t.link_id=$1 AND m.id=$2 AND m.mm_post IS NOT NULL AND m.recipient_agent_id=$3 AND m.recipient_session=$4")
+          .bind(link).bind(parent).bind(auth.agent_id).bind(&auth.session).fetch_optional(&mut *tx).await?
+          .ok_or_else(||BusError::invalid("Mattermost thread no longer linked"))?)
+    } else {
+        None
+    };
+    let text = format!(
+        "**{label} · {}{}**\n`{}/{}`\n\n{body}\n\n_Ответьте в ветке этого сообщения._",
+        auth.team_slug, project, auth.agent_name, auth.session
+    );
+    let (post, sent_ms) = bot.send(&channel, &text, root.as_deref()).await?;
+    if root.is_none() || question {
+        sqlx::query("INSERT INTO mm_threads(root,link_id,question,sent_ms) VALUES($1,$2,$3,$4)")
+            .bind(root.unwrap_or(post))
+            .bind(link)
+            .bind(id)
+            .bind(sent_ms)
+            .execute(&mut *tx)
+            .await?;
+    }
+    Ok(())
 }

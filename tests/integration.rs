@@ -120,7 +120,7 @@ async fn spawn_server_with_ping(
     let app = build_router(
         pool,
         &ServeOptions {
-            full_tools: true,
+            modules: <ai_crew_sync::tools::Module as clap::ValueEnum>::value_variants().to_vec(),
             bind: String::new(),
             allowed_hosts: vec![],
             allowed_origins: vec![],
@@ -409,7 +409,7 @@ async fn setup_rate_limited(schema: &str, per_minute: u32) -> Option<Harness> {
     let app = build_router(
         pool.clone(),
         &ServeOptions {
-            full_tools: true,
+            modules: <ai_crew_sync::tools::Module as clap::ValueEnum>::value_variants().to_vec(),
             bind: String::new(),
             allowed_hosts: vec![],
             allowed_origins: vec![],
@@ -554,7 +554,6 @@ async fn tools_are_advertised_with_schemas() {
         "release_task",
         "list_tasks",
         "get_task",
-        "heartbeat",
         "find_recipient",
         "set_note",
         "get_note",
@@ -656,16 +655,12 @@ async fn tools_are_advertised_with_schemas() {
         post["properties"]["handoff"]["enum"],
         json!(["offer", "accept", "decline", "withdraw"])
     );
-    let beat = Value::Object(find("heartbeat").input_schema.as_ref().clone());
-    for hidden in ["wake", "wake_token", "attention", "refresh_only"] {
-        assert!(beat["properties"].get(hidden).is_none(), "{beat}");
-    }
-    call(
-        &client2,
-        "heartbeat",
-        json!({"attention": "idle", "refresh_only": true}),
-    )
-    .await;
+    assert!(
+        find("post_message").input_schema["properties"]
+            .get("attachments")
+            .is_none()
+    );
+    assert!(!all.iter().any(|t| t.name == "heartbeat"));
 }
 
 /// The same fields on the server's own replies, for a client that reaches
@@ -1316,7 +1311,7 @@ async fn a_question_survives_reading_and_timeout_until_a_linked_reply() {
     )
     .await;
     let id = &sent["message"]["id"];
-    let wait = json!({"question_id":id, "timeout_seconds":5});
+    let wait = json!({"message_id":id, "timeout_seconds":5});
 
     call(&b, "read_messages", json!({"scope":"inbox"})).await;
     assert_eq!(call(&b, "whoami", json!({})).await["pending_questions"], 1);
@@ -1450,7 +1445,12 @@ async fn a_wait_on_one_replica_wakes_on_the_other_replicas_write() {
         tokio::spawn(async move {
             let client = connect(&base, &token).await;
             let started = std::time::Instant::now();
-            let result = call(&client, "wait_for_updates", json!({"timeout_seconds": 20})).await;
+            let result = call(
+                &client,
+                "wait_for_updates",
+                json!({"scope":"all","timeout_seconds": 20}),
+            )
+            .await;
             let _ = client.cancel().await;
             (result, started.elapsed())
         })
@@ -1743,52 +1743,26 @@ async fn attachment_quotas_are_enforced_per_team() {
         .await
         .unwrap();
 
-    let file = |n: usize| json!([{"filename": "f.bin", "data_base64": b64(&vec![b'x'; n])}]);
-
-    // Two 128 KiB files fit.
-    for _ in 0..2 {
-        call(
-            &joaquin,
-            "post_message",
-            json!({"channel": "dev", "body": "chunk", "attachments": file(128 * 1024)}),
-        )
-        .await;
-    }
-
-    // The third does not, and the error says what to do about it.
-    let err = call_expect_error(
+    let post = call(
         &joaquin,
         "post_message",
-        json!({"channel": "dev", "body": "chunk", "attachments": file(128 * 1024)}),
+        json!({"channel":"dev","body":"files"}),
     )
     .await;
-    assert!(err.contains("quota"), "names the problem: {err}");
-    assert!(
-        err.contains("307200") && err.contains("raise the quota"),
-        "states the limit and the way out: {err}"
-    );
-
-    // The rejection is atomic: the message did not land either.
-    let msgs = call(
-        &joaquin,
-        "read_messages",
-        json!({"scope": "dev", "only_new": false}),
-    )
-    .await;
-    assert_eq!(
-        msgs["messages"].as_array().map(Vec::len),
-        Some(2),
-        "a quota rejection must not leave the message behind: {msgs:?}"
-    );
-
-    // Another team's quota is its own business.
-    call(
+    let other = call(
         &spy,
         "post_message",
-        json!({"channel": "dev", "body": "unbounded", "attachments": file(200 * 1024)}),
+        json!({"channel":"dev","body":"files"}),
     )
     .await;
-
+    let file = |post: &Value, n: usize| json!({"message_id":post["message"]["id"],"filename":"f.bin","data_base64":b64(&vec![b'x';n])});
+    for _ in 0..2 {
+        call(&joaquin, "attach_file", file(&post, 128 * 1024)).await;
+    }
+    let err = call_expect_error(&joaquin, "attach_file", file(&post, 128 * 1024)).await;
+    assert!(err.contains("quota"), "{err}");
+    call(&spy, "attach_file", file(&other, 200 * 1024)).await;
+    let mid = post["message"]["id"].as_i64().unwrap();
     // Usage counts only this team's bytes.
     let team: (Uuid,) = sqlx::query_as("SELECT id FROM teams WHERE slug = 'acme'")
         .fetch_one(&h.pool)
@@ -1815,14 +1789,11 @@ async fn attachment_quotas_are_enforced_per_team() {
             tokio::spawn(async move {
                 let c = connect(&base, &token).await;
                 let args: serde_json::Map<String, serde_json::Value> =
-                    serde_json::from_value(json!({"channel": "dev", "body": "race",
-                           "attachments": [{"filename": "r.bin",
-                                            "data_base64": base64::engine::general_purpose::STANDARD
-                                                .encode(vec![b'y'; 90 * 1024])}]}))
+                    serde_json::from_value(json!({"message_id":mid,"filename":"r.bin","data_base64":base64::engine::general_purpose::STANDARD.encode(vec![b'y';90*1024])}))
                     .unwrap();
                 let ok = c
                     .call_tool(
-                        CallToolRequestParams::new("post_message".to_string()).with_arguments(args),
+                        CallToolRequestParams::new("attach_file".to_string()).with_arguments(args),
                     )
                     .await
                     .map(|r| r.is_error != Some(true))
@@ -2180,24 +2151,15 @@ async fn attachments_travel_with_messages_and_tasks() {
 
     let diff = "diff --git a/src/lib.rs b/src/lib.rs\n-old\n+new\n";
 
-    // A channel message ships with its file in one call.
-    call(&joaquin, "create_channel", json!({"name": "dev"})).await;
-    let posted = call(
+    call(&joaquin, "create_channel", json!({"name":"dev"})).await;
+    let post = call(
         &joaquin,
         "post_message",
-        json!({
-            "channel": "dev", "body": "parser fix attached",
-            "attachments": [{
-                "filename": "fix.diff", "content_type": "text/plain",
-                "data_base64": b64(diff.as_bytes())
-            }]
-        }),
+        json!({"channel":"dev","body":"parser fix"}),
     )
     .await;
-    let att = &posted["message"]["attachments"][0];
-    assert_eq!(att["filename"], "fix.diff", "{posted:?}");
+    let att=call(&joaquin,"attach_file",json!({"message_id":post["message"]["id"],"filename":"fix.diff","data_base64":b64(diff.as_bytes())})).await;
     let att_id = att["id"].as_i64().unwrap();
-
     // A teammate sees the attachment listed and downloads identical bytes.
     let read = call(&marta, "read_messages", json!({"scope": "dev"})).await;
     let msg = read["messages"].as_array().unwrap().last().unwrap().clone();
@@ -2211,12 +2173,11 @@ async fn attachments_travel_with_messages_and_tasks() {
         &joaquin,
         "post_message",
         json!({
-            "to": "marta", "body": "the failing log",
-            "attachments": [{"filename": "secret.log", "data_base64": b64(b"boom")}]
-        }),
+            "to":"marta","body":"the failing log"}),
     )
     .await;
-    let dm_att = dm["message"]["attachments"][0]["id"].as_i64().unwrap();
+    let secret=call(&joaquin,"attach_file",json!({"message_id":dm["message"]["id"],"filename":"secret.log","data_base64":b64(b"boom")})).await;
+    let dm_att = secret["id"].as_i64().unwrap();
     call(&marta, "get_attachment", json!({"id": dm_att})).await;
     let err = call_expect_error(&pedro, "get_attachment", json!({"id": dm_att})).await;
     assert!(
@@ -2837,9 +2798,6 @@ async fn tool_metadata_separates_two_chats_on_one_connection() {
     assert_eq!(a["session"], ai_crew_sync::context::session_for_host("a"));
     assert_ne!(a["session"], b["session"]);
     assert_eq!(a["session_source"], "threadId");
-    for chat in ["a", "b"] {
-        from_chat(&client, chat, "heartbeat", json!({"repo":chat})).await;
-    }
     let board = call(&client, "find_recipient", json!({})).await;
     assert_eq!(board["sessions"].as_array().unwrap().len(), 2);
     let args = json!({"name":"test-resource"});
@@ -3151,7 +3109,7 @@ async fn only_the_chat_that_was_asked_can_answer() {
     )
     .await;
     let id = &sent["message"]["id"];
-    let wait = json!({"question_id":id});
+    let wait = json!({"message_id":id});
     let reply = json!({"reply_to":id,"body":"Applied"});
     call_expect_error(&web, "post_message", reply.clone()).await;
     call_expect_error(&web, "wait_for_updates", wait.clone()).await;
@@ -3393,7 +3351,7 @@ async fn an_announcement_reaches_a_session_focused_elsewhere() {
     // From another window of the same agent: a guard against "your own
     // messages" at agent level would discard it.
     let general = connect_with_session(&h.base, &token, "general").await;
-    call(&general, "read_messages", json!({})).await;
+    call(&general, "read_messages", json!({"scope":"all"})).await;
     let posted = call(
         &general,
         "post_message",
@@ -15136,8 +15094,13 @@ async fn an_inbox_wait_ignores_channel_backlog_and_wakes_on_a_direct_message() {
         .await;
     }
 
-    // The default scope reports the channel backlog at once, as before.
-    let all = call(&joaquin, "wait_for_updates", json!({"timeout_seconds": 5})).await;
+    // An explicit full feed includes the channel backlog.
+    let all = call(
+        &joaquin,
+        "wait_for_updates",
+        json!({"scope":"all","timeout_seconds": 5}),
+    )
+    .await;
     assert_eq!(all["woke"], true, "{all}");
     assert_eq!(all["message_scope"], "all", "{all}");
     assert_eq!(all["unread_in_scope"], 3, "{all}");
@@ -17322,11 +17285,11 @@ async fn a_direct_message_is_read_once_whatever_scope_returned_it() {
     }
 
     // One page at a time: nothing is lost between the two positions.
-    let page = call(&b, "read_messages", json!({"limit": 1})).await;
+    let page = call(&b, "read_messages", json!({"scope":"all","limit": 1})).await;
     assert_eq!(bodies(&page), ["dm1"]);
-    let inbox = call(&b, "read_messages", json!({"scope": "inbox"})).await;
+    let inbox = call(&b, "read_messages", json!({"scope":"inbox"})).await;
     assert_eq!(bodies(&inbox), ["dm2"]);
-    let rest = call(&b, "read_messages", json!({})).await;
+    let rest = call(&b, "read_messages", json!({"scope":"all"})).await;
     assert_eq!(bodies(&rest), ["c1"]);
     assert_eq!(
         call(&b, "whoami", json!({})).await["unread_direct_messages"],
@@ -17334,15 +17297,20 @@ async fn a_direct_message_is_read_once_whatever_scope_returned_it() {
     );
 
     call(&a, "post_message", json!({"to": "b/s", "body": "dm3"})).await;
-    let all = call(&b, "read_messages", json!({})).await;
+    let all = call(&b, "read_messages", json!({"scope":"all"})).await;
     assert_eq!(bodies(&all), ["dm3"]);
-    let again = call(&b, "read_messages", json!({"scope": "inbox"})).await;
+    let again = call(&b, "read_messages", json!({"scope":"inbox"})).await;
     assert!(bodies(&again).is_empty(), "{again}");
     let idle = call(&b, "wait_for_updates", json!({"timeout_seconds": 5})).await;
     assert_eq!(idle["unread_in_scope"], 0, "{idle}");
 
     // The view across chats keeps its own position.
-    let every = call(&b, "read_messages", json!({"all_sessions": true})).await;
+    let every = call(
+        &b,
+        "read_messages",
+        json!({"scope":"all","all_sessions": true}),
+    )
+    .await;
     assert_eq!(bodies(&every), ["dm1", "c1", "dm2", "dm3"]);
     h.shutdown().await;
 }

@@ -3,6 +3,8 @@ description: Claim a shared task (or the next unblocked one) with a lease and sh
 argument-hint: "<task-key | next> [lease minutes, default 15]"
 ---
 
+Requires tasks. If unavailable, tell me and stop.
+
 Take a task from the crew bus queue so nobody else does the same work.
 
 Input: $ARGUMENTS

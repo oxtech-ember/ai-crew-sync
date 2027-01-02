@@ -472,7 +472,7 @@ pub struct WaitEvent {
 pub struct WaitResult {
     /// Original question, when waiting for a specific reply.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub question_id: Option<i64>,
+    pub message_id: Option<i64>,
     /// Linked reply from the intended chat. Absent on timeout.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub answer: Option<MessageInfo>,

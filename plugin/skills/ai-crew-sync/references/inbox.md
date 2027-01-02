@@ -3,6 +3,8 @@
 
 Arguments, when the user gives any: 
 
+Requires groups. If unavailable, tell me and stop.
+
 Show me what is waiting for me in addressed conversations.
 
 Steps:

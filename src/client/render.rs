@@ -108,7 +108,7 @@ pub(super) fn render(cmd: &ClientCmd, value: &Value) -> anyhow::Result<()> {
             println!("sent [{}] to {}", m["id"], value["delivered_to"]);
         }
         ClientCmd::Wait {
-            question_id: Some(_),
+            message_id: Some(_),
             ..
         } => {
             if value["woke"].as_bool() == Some(true) {

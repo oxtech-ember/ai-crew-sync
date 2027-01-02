@@ -3,6 +3,8 @@ description: Hold a shared resource (deploy, migration, environment) for a while
 argument-hint: "<resource> [minutes, default 30] [purpose]"
 ---
 
+Requires locks. If unavailable, tell me and stop.
+
 Take a lock on a shared resource through the crew bus.
 
 Input: $ARGUMENTS

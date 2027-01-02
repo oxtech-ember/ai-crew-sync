@@ -3,6 +3,8 @@
 
 Arguments, when the user gives any: <key> [text] | find <query> | <scope>/<key> [text]
 
+Requires notes. If unavailable, tell me and stop.
+
 Use the crew bus shared notes as the team's durable memory.
 
 Input: the user's request, in their words

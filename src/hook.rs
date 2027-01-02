@@ -360,7 +360,7 @@ async fn session_start_context(binding: &Binding, digest_hours: i64) -> anyhow::
     }
     lines.push(
         "- Check attention.wake in find_recipient. Call read_messages or wait_for_updates to \
-         receive what teammates sent. Claim shared work with claim_task before starting it."
+         receive what teammates sent."
             .to_owned(),
     );
     Ok(lines.join("\n"))

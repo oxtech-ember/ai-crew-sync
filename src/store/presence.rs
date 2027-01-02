@@ -150,6 +150,7 @@ const MAX_PRESENCE_FIELD_BYTES: usize = 256;
 /// filter by. Bounded like a session label.
 pub const MAX_LABEL_BYTES: usize = 64;
 
+#[derive(Default)]
 pub struct HeartbeatInput {
     pub status: Option<String>,
     pub repo: Option<String>,

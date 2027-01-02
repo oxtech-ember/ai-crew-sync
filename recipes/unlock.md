@@ -1,4 +1,6 @@
 <!-- slash: description="Release a shared resource you hold, or list the locks" hint="[resource]" -->
+Requires locks. If unavailable, tell me and stop.
+
 Release a lock on the crew bus.
 
 Input: {{input}}

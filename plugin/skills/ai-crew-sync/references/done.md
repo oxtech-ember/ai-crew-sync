@@ -3,6 +3,8 @@
 
 Arguments, when the user gives any: <task-key> [result]
 
+Requires tasks. If unavailable, tell me and stop.
+
 Finish a task on the crew bus.
 
 Input: the user's request, in their words

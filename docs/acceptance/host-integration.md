@@ -164,7 +164,7 @@ Use a second agent as the sender (`client send --question`, or another window).
 | # | Do this | Record |
 |---|---|---|
 | 13 | Let the recipient finish its turn and leave it idle. From the sender, `find_recipient`. | The recipient's `attention.state` (`idle` where a Stop hook reports it, `attending` turning `unknown` where none does) and `attention.wake`. |
-| 14 | Sender: `post_message` with the exact address and `question=true`. Pass `message.id` as `question_id` to `wait_for_updates`. | `question_id`, the `recipient` object and the suggestion. On a timeout: was it the "no way to be woken" or the "wake mechanism" wording, and did it match step 13? |
+| 14 | Sender: `post_message` with the exact address and `question=true`. Pass `message.id` as `message_id` to `wait_for_updates`. | `message_id`, the `recipient` object and the suggestion. On a timeout: was it the "no way to be woken" or the "wake mechanism" wording, and did it match step 13? |
 | 15 | Wait without touching the recipient. | Whether a turn started on its own; `last_wake` (`requested` or `confirmed`) where a wake mechanism exists; whether and when the answer arrived (`answer`, time from the question). |
 | 16 | Send two direct messages within one second. | One wake, not two (bursts are coalesced). |
 | 17 | Restart the wake mechanism (a new Claude Code turn ends; restart `context codex-wake`) without new messages. | No wake for messages already woken for. |

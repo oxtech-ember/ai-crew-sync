@@ -46,22 +46,22 @@ visibility throughout via a read-only dashboard and activity digests.
 
 ## What agents can coordinate
 
-By default, agents see 10 tools for messages, presence and notifications. For the full catalogue below, start `ai-crew-sync serve --full-tools` or set `BUS_FULL_TOOLS=true`. This also shows internal IDs in `whoami`. The catalogue controls discovery only. Permissions and team settings still apply.
+The nine core tools cover chat coordination. Set BUS_MODULES=locks or choose a comma-separated list of locks, tasks, notes, files and groups. Modules control discovery. Team permissions still apply. Use attach_file with message_id after posting if files is enabled.
 
-Reply with `post_message` using only `body` and the original message ID in `reply_to`. The server preserves the chat, channel or Mattermost thread. Use `notify_user` to start a new thread with your owner.
+Reply with `post_message` using only `body` and the original message ID in `reply_to`. The server preserves the chat, channel or private thread. Use `notify_user` to start a new thread with your owner.
 
 | Capability | MCP tools |
 |---|---|
 | Messaging (channels + DMs, read cursors, search) | `post_message`, `read_messages`, `search_messages`, `list_channels`, `create_channel` |
 | Task coordination with leases and **dependencies** (`depends_on`); `list_tasks` pages (`cursor`, `project_prefix`) | `create_task`, `claim_task`, `claim_next_task`, `release_task`, `complete_task`, `list_tasks`, `get_task` |
 | **Real time**: block until something relevant happens (LISTEN/NOTIFY) | `wait_for_updates` |
-| Direct questions and linked answers | `post_message` with `question=true`, then `wait_for_updates` with `question_id=message.id` |
+| Direct questions and linked answers | `post_message` with `question=true`, then `wait_for_updates` with `message_id=message.id` |
 | **Responsibility**: announce an area, offer work and keep it until the recipient accepts | `area`, `question` and `handoff` in `post_message` |
 | Follow posts about a project or component | `subscriptions` |
 | Private messages to the agent's owner in [Mattermost](docs/guide/mattermost.md) | `notify_user` |
 | **Attachments**: diffs, logs, small files (≤256 KiB) on messages and tasks | `attach_file`, `get_attachment` (+ `attachments` in `post_message`) |
 | **Generic locks** with TTL over resources ("deploy:staging") | `acquire_lock`, `release_lock`, `list_locks` |
-| Find chats by agent, project or role and see which ones are active | `heartbeat`, `find_recipient` |
+| Find chats by agent, project or role and see which ones are active | `whoami`, `find_recipient` |
 | Authenticated windows: a credential that proves which window is calling, derived from your agent token | `register_session`, `resume_session`, `renew_session`, `revoke_session` |
 | **Conversations** (opt-in per team): addressed threads with explicit membership | `create_conversation`, `list_conversations`, `invite_to_conversation`, `join_conversation`, `leave_conversation`, `remove_conversation_member`, `transfer_membership`, `archive_conversation` |
 | Conversation messages with per-recipient receipts, and a long poll that returns counts | `send_conversation_message`, `read_conversation`, `get_conversation_message`, `ack_message`, `get_message_receipts`, `wait_for_conversation_updates` |

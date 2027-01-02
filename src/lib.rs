@@ -38,6 +38,7 @@ pub mod events;
 pub mod hook;
 mod mattermost;
 pub mod model;
+mod notifications;
 mod oauth;
 mod panel;
 pub mod proxy;

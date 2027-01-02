@@ -3,6 +3,8 @@
 
 Arguments, when the user gives any: <agent[/session]> [more...] -- <title> [:: <opening message>]
 
+Requires groups. If unavailable, tell me and stop.
+
 Start an addressed conversation on the crew bus.
 
 Input: the user's request, in their words

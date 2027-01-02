@@ -3,6 +3,8 @@ description: Open a private conversation with specific teammates' windows
 argument-hint: "<agent[/session]> [more...] -- <title> [:: <opening message>]"
 ---
 
+Requires groups. If unavailable, tell me and stop.
+
 Start an addressed conversation on the crew bus.
 
 Input: $ARGUMENTS

@@ -482,7 +482,7 @@ when something happens or the time is up. The host must allow a tool call
 that long; for Codex, set `tool_timeout_sec` on the server (see
 `examples/codex-config.toml`).
 
-For event waits without `question_id`, the `wait_for_updates` result
+For event waits without `message_id`, the `wait_for_updates` result
 carries `resume_from`, its position on the bus; pass it back as `since` and
 the next wait reports at once the task, lock and note changes that landed in
 between (messages never needed it: their unread state is in the database).
@@ -841,7 +841,7 @@ Ask a chat once and wait using the returned message ID. For example, if the serv
 
 ```
 post_message {"to":"joaquin/market-data","body":"Is the suite green?","question":true}
-wait_for_updates {"question_id":42}
+wait_for_updates {"message_id":42}
 ```
 
 The other chat replies with `post_message {"body":"Yes","reply_to":42}`. A wait checks stored replies first. On timeout inspect `recipient.windows` and `suggestion`. Reuse the ID to wait again. Only the sending chat can do so. A timeout leaves responsibility with the sender.

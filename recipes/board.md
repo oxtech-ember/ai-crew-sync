@@ -1,4 +1,6 @@
 <!-- slash: description="Show the shared task board and the resource locks at a glance" hint="[open | claimed | blocked | done]" -->
+Requires tasks and locks. If unavailable, tell me and stop.
+
 Show me the state of the crew bus task queue.
 
 Input: {{input}}

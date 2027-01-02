@@ -3,6 +3,8 @@
 
 Arguments, when the user gives any: <resource> [minutes, default 30] [purpose]
 
+Requires locks. If unavailable, tell me and stop.
+
 Take a lock on a shared resource through the crew bus.
 
 Input: the user's request, in their words

@@ -3,6 +3,8 @@ description: Conversation messages addressed to this window that are waiting on 
 argument-hint: ""
 ---
 
+Requires groups. If unavailable, tell me and stop.
+
 Show me what is waiting for me in addressed conversations.
 
 Steps:
