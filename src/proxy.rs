@@ -3297,6 +3297,24 @@ pub async fn run(opts: ProxyOptions) -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod renewal_tests {
+    /// An older bus still lists `resume_session`.
+    #[test]
+    fn a_listed_resume_takes_no_lifetime() {
+        let schema = serde_json::json!({
+            "type": "object", "properties": {"ttl_seconds": {"type": "integer"}}
+        });
+        let serde_json::Value::Object(schema) = schema else {
+            unreachable!()
+        };
+        let tool = super::as_proxied(rmcp::model::Tool::new(
+            "resume_session",
+            "Reconnect.",
+            std::sync::Arc::new(schema),
+        ));
+        assert!(tool.input_schema["properties"].get("ttl_seconds").is_none());
+        assert_eq!(tool.input_schema["additionalProperties"], false);
+    }
+
     #[test]
     fn renewal_lead_is_half_the_lifetime_unless_overridden_and_inside_it() {
         assert_eq!(super::renewal_lead_secs(24 * 3600, None), 12 * 3600);

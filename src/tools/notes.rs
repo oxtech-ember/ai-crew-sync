@@ -120,7 +120,9 @@ impl Bus {
         ))
     }
 
-    #[tool(description = "Delete a team note and its entire revision history.")]
+    #[tool(
+        description = "Delete a team note and its entire revision history. This cannot be undone."
+    )]
     async fn delete_note(
         &self,
         ctx: RequestContext<rmcp::RoleServer>,

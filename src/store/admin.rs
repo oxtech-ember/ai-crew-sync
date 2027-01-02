@@ -967,35 +967,6 @@ pub async fn resolve_admin(pool: &PgPool, raw: &str) -> BusResult<Option<AdminCt
     }))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn names_are_normalised_and_bounded() {
-        assert_eq!(check_name("agent name", "  Backend ").unwrap(), "backend");
-        assert!(check_name("agent name", "").is_err());
-        assert!(check_name("agent name", "with space").is_err());
-        assert!(check_name("agent name", "a/b").is_err());
-        assert!(check_name("agent name", &"x".repeat(MAX_NAME_BYTES + 1)).is_err());
-    }
-
-    #[test]
-    fn labels_are_optional_and_bounded() {
-        assert_eq!(check_label(None).unwrap(), None);
-        assert_eq!(check_label(Some("  ".into())).unwrap(), None);
-        assert_eq!(
-            check_label(Some(" sesion backend ".into()))
-                .unwrap()
-                .as_deref(),
-            Some("sesion backend")
-        );
-        assert!(check_label(Some("x".repeat(MAX_LABEL_BYTES + 1))).is_err());
-        assert!(check_label(Some("a\nb".into())).is_err());
-        assert!(check_display("team name", Some("Acme\x1b[31m".into())).is_err());
-    }
-}
-
 // Local enrollment and web operations use the same audit trail as the CLI.
 async fn insert_user(
     tx: &mut sqlx::PgConnection,
@@ -1166,4 +1137,33 @@ pub(crate) async fn panel_agent(
     }
     tx.commit().await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_are_normalised_and_bounded() {
+        assert_eq!(check_name("agent name", "  Backend ").unwrap(), "backend");
+        assert!(check_name("agent name", "").is_err());
+        assert!(check_name("agent name", "with space").is_err());
+        assert!(check_name("agent name", "a/b").is_err());
+        assert!(check_name("agent name", &"x".repeat(MAX_NAME_BYTES + 1)).is_err());
+    }
+
+    #[test]
+    fn labels_are_optional_and_bounded() {
+        assert_eq!(check_label(None).unwrap(), None);
+        assert_eq!(check_label(Some("  ".into())).unwrap(), None);
+        assert_eq!(
+            check_label(Some(" sesion backend ".into()))
+                .unwrap()
+                .as_deref(),
+            Some("sesion backend")
+        );
+        assert!(check_label(Some("x".repeat(MAX_LABEL_BYTES + 1))).is_err());
+        assert!(check_label(Some("a\nb".into())).is_err());
+        assert!(check_display("team name", Some("Acme\x1b[31m".into())).is_err());
+    }
 }

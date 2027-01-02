@@ -17,8 +17,9 @@ use crate::{
 pub struct NotifyArgs {
     /// Text for your agent's owner. Do not include secrets.
     message: String,
-    /// info, question or blocker. Defaults to info.
-    #[serde(rename = "type")]
+    /// Defaults to info.
+    #[serde(default, rename = "type")]
+    #[schemars(schema_with = "crate::model::notice_kind")]
     kind: Option<String>,
 }
 const ASK_DEFAULT_TIMEOUT_SECS: i64 = 45;
@@ -67,27 +68,41 @@ async fn has_another_live_session(
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct PostMessageArgs {
-    /// Channel to broadcast to. Mutually exclusive with `to`.
+    /// Team channel. Choose either channel or to.
     #[serde(default)]
     pub channel: Option<String>,
     /// Channel messages only. Alert all listening chats about urgent team changes.
     #[serde(default)]
     pub announce: bool,
-    /// Use agent/session for one chat or agent for all its chats. Choose either to or channel.
+    /// agent/session for one chat, or agent for all its chats.
     #[serde(default)]
     pub to: Option<String>,
     /// The message text. Keep it short and factual; teammates' agents read
     /// this. Hard limit 1 MiB — attach a file rather than pasting a huge log.
     pub body: String,
-    /// ID of the original message. Set the destination separately.
+    /// ID of the message you answer. Without it your message does not count as an answer. Set
+    /// to or channel as well.
     #[serde(default)]
     pub reply_to: Option<i64>,
-    /// Set project and area for subscribers. Set question=true only to request a reply.
-    /// For a direct transfer use area and crew_handoff=offer. You remain responsible until the
-    /// recipient replies with crew_handoff=accept. To refuse, reply with crew_handoff=decline
-    /// and explain why in body. Use reply_to with the offer ID for either reply.
-    /// Withdraw a pending offer before redirecting it. A decline needs no withdrawal.
+    /// Project this message is about. Chats that follow it are notified of channel messages.
+    #[serde(default)]
+    pub project: Option<String>,
+    /// Component or work area this message is about, for example Ports / Assimp.
+    #[serde(default)]
+    pub area: Option<String>,
+    /// True only if you need a reply.
+    #[serde(default)]
+    pub question: bool,
+    /// Transfer of responsibility for area, in direct messages only. offer starts it and you
+    /// stay responsible until accept. Answer an offer with accept, or with decline and the
+    /// reason in body. withdraw cancels your own pending offer. All three need reply_to with
+    /// the offer ID.
+    #[serde(default)]
+    #[schemars(schema_with = "crate::model::handoff_step")]
+    pub handoff: Option<String>,
+    /// Extra JSON data. Use the named arguments above where one exists.
     #[serde(default)]
     #[schemars(schema_with = "crate::model::any_json_schema")]
     pub metadata: Option<serde_json::Value>,
@@ -95,6 +110,34 @@ pub struct PostMessageArgs {
     /// files, 256 KiB each (decoded).
     #[serde(default)]
     pub attachments: Option<Vec<AttachmentInput>>,
+}
+
+/// Fold the named arguments into `metadata`, where the bus and older clients
+/// keep them. The same key given twice with different values is an error.
+pub(super) fn with_labels(
+    metadata: Option<serde_json::Value>,
+    labels: [(&str, Option<serde_json::Value>); 4],
+) -> Result<Option<serde_json::Value>, crate::error::BusError> {
+    use crate::error::BusError;
+    if labels.iter().all(|(_, v)| v.is_none()) {
+        return Ok(metadata);
+    }
+    let mut value =
+        crate::store::normalize_metadata(metadata).unwrap_or_else(|| serde_json::json!({}));
+    let map = value
+        .as_object_mut()
+        .ok_or_else(|| BusError::invalid("metadata must be a JSON object"))?;
+    for (key, label) in labels {
+        let Some(label) = label else { continue };
+        if map.get(key).is_some_and(|old| *old != label) {
+            return Err(BusError::invalid(format!(
+                "metadata.{key} contradicts the argument of the same meaning. Send only the \
+                 argument"
+            )));
+        }
+        map.insert(key.to_owned(), label);
+    }
+    Ok(Some(value))
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -108,9 +151,9 @@ pub struct AttachmentInput {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ReadMessagesArgs {
-    /// Use inbox for direct messages, a channel name for one channel, or all for both
-    /// (default).
+    /// inbox for direct messages, a channel name for one channel, or all for both (default).
     #[serde(default = "default_scope")]
     pub scope: String,
     /// When true (the default) return only messages you have not read yet and
@@ -127,6 +170,7 @@ pub struct ReadMessagesArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct AskAgentArgs {
     /// Use list_sessions to find an exact agent/session address. An agent name alone asks all
     /// its chats.
@@ -158,8 +202,11 @@ fn timeout_suggestion(
         "ask_agent again with resume_message_id={question_id} (it does not re-send the question)"
     );
     let stored = format!(
-        "You still own the problem. Continue within your authority or ask another qualified agent. If blocked, report what you tried and what is missing. {to} has not answered within {timeout}s. Your question (message {question_id}) is \
-         stored and stays in their inbox"
+        "You still own the problem. Continue within your authority or ask another qualified \
+         agent. If blocked, report what you tried and what is missing. Only a reply with \
+         reply_to={question_id} counts as the answer, so also check read_messages. {to} has \
+         not answered within {timeout}s. Your question (message {question_id}) is stored and \
+         stays in their inbox"
     );
     let live = recipient.windows.iter().filter(|w| w.online).count();
     let reach = match recipient.routing.as_str() {
@@ -224,7 +271,7 @@ pub struct SearchMessagesArgs {
 #[tool_router(router = messaging_router, vis = "pub")]
 impl Bus {
     #[tool(
-        description = "Follow new channel posts in this chat by project, area or both. Use list to see filters, unfollow to remove an exact filter, read to collect new posts from all filters. Repeat while more is true."
+        description = "Follow channel posts about a project, an area or both. follow and unfollow take the filter, list shows your filters, read returns new posts. Repeat read while more is true."
     )]
     async fn subscriptions(
         &self,
@@ -258,7 +305,7 @@ impl Bus {
     }
 
     #[tool(
-        description = "Send your owner a private Mattermost message. Thread replies return to this chat via read_messages. Use this for human input, including replies to human: senders."
+        description = "Send your owner, a person, a private Mattermost message. Use it when you need human input or to answer a human: sender. Replies arrive in read_messages."
     )]
     async fn notify_user(
         &self,
@@ -270,16 +317,16 @@ impl Bus {
             messaging::notify_owner(
                 &self.db,
                 &auth,
+                None,
                 &args.message,
                 args.kind.as_deref().unwrap_or("info"),
+                None,
             )
             .await?,
         ))
     }
     #[tool(
-        description = "Send to one chat with to=agent/session, all chats of an agent with \
-                       to=agent, or a team channel with channel. For a direct reply, use \
-                       from/from_session when available and set reply_to to the message ID."
+        description = "Send a message to one chat (to=agent/session), to all chats of an agent (to=agent) or to a team channel (channel). To answer, set to=from/from_session and reply_to. Use ask_agent if you want to wait for the reply."
     )]
     async fn post_message(
         &self,
@@ -288,18 +335,42 @@ impl Bus {
     ) -> Result<Json<PostMessageResult>, ErrorData> {
         let auth = auth_of(&ctx)?;
         let raw = args.attachments.unwrap_or_default();
-        if args.to.as_deref() == Some("@owner") {
-            if args.channel.is_some() || args.reply_to.is_some() || args.announce || !raw.is_empty()
+        let metadata = with_labels(
+            args.metadata,
+            [
+                ("project", args.project.map(Into::into)),
+                ("area", args.area.map(Into::into)),
+                ("question", args.question.then_some(true.into())),
+                ("crew_handoff", args.handoff.map(Into::into)),
+            ],
+        )?;
+        // A person has no inbox on the bus. Replies to `human:` senders, and
+        // the @owner address for clients with a cached tool list, go to
+        // Mattermost instead of a message that nobody would ever read.
+        let to = args.to.as_deref().map(str::trim);
+        if let Some(to) = to.filter(|to| *to == "@owner" || to.starts_with(messaging::HUMAN_PREFIX))
+        {
+            let data = crate::store::message_metadata(metadata)?;
+            if args.channel.is_some()
+                || args.announce
+                || !raw.is_empty()
+                || data.get("crew_handoff").is_some()
             {
-                return Err(crate::error::BusError::invalid("Use @owner with text only").into());
+                return Err(crate::error::BusError::invalid(
+                    "a message to a person is text only: no channel, announce, attachments or \
+                     handoff",
+                )
+                .into());
             }
-            let kind = args
-                .metadata
-                .as_ref()
-                .and_then(|m| m["type"].as_str())
-                .unwrap_or("info");
+            let kind = match data["type"].as_str() {
+                Some(kind) => kind,
+                None if data["question"] == true => "question",
+                None => "info",
+            };
+            let person = (to != "@owner").then_some(to);
             return Ok(Json(
-                messaging::notify_owner(&self.db, &auth, &args.body, kind).await?,
+                messaging::notify_owner(&self.db, &auth, person, &args.body, kind, args.reply_to)
+                    .await?,
             ));
         }
         if raw.len() > 8 {
@@ -319,16 +390,14 @@ impl Bus {
             announce: args.announce,
             body: args.body,
             reply_to: args.reply_to,
-            metadata: args.metadata,
+            metadata,
             attachments,
         };
         Ok(Json(messaging::post_message(&self.db, &auth, input).await?))
     }
 
     #[tool(
-        description = "Read new messages and advance this chat's position for the chosen scope. \
-                       Use scope=inbox for direct messages. Set only_new=false to review \
-                       history without marking it read."
+        description = "Read new messages and mark them read for this chat. Use scope=inbox for direct messages only. Set only_new=false to see recent history without marking it read."
     )]
     async fn read_messages(
         &self,
@@ -348,9 +417,7 @@ impl Bus {
     }
 
     #[tool(
-        description = "Send a question to agent/session for one chat or agent for all its \
-                       chats. Wait for a reply. After a timeout, use the question_message_id as \
-                       resume_message_id to keep waiting without sending it again."
+        description = "Ask one agent a question and wait up to 55 seconds. Only a reply with reply_to counts as the answer. You still own the problem if nobody answers. After a timeout, pass question_message_id as resume_message_id to wait again without resending."
     )]
     async fn ask_agent(
         &self,

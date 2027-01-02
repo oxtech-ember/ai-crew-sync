@@ -10,4 +10,4 @@ Steps:
 4. If the claim is refused, report the reason verbatim: it names who holds the task and when the lease ends, or which dependencies block it. Do not retry in a loop; offer to wait for it with `wait_for_updates` (`kinds: ["task"]`, the `wait` recipe) if I want to be told when it frees up.
 5. If it succeeded, call `get_task` for the key and show me the brief: title, description, dependencies, attachments (names only), who created it and when.
 
-Confirm with the key, the lease end, and the rule: renew with `renew_task_lease` before it lapses, `complete_task` (the `done` recipe) when finished, the `handoff` recipe if someone else should continue. A lapsed lease reads as open and anyone may take the task.
+Confirm with the key, the lease end, and the rule: call `claim_task` again before it lapses, `complete_task` (the `done` recipe) when finished, the `handoff` recipe if someone else should continue. A lapsed lease reads as open and anyone may take the task.

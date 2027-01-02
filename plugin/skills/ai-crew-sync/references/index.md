@@ -10,7 +10,7 @@ then follow its steps.
 - [catchup](catchup.md): Catch up on what happened on the crew bus since you last looked
 - [claim](claim.md): Claim a shared task (or the next unblocked one) with a lease and show the brief
 - [done](done.md): Complete a task you hold and post a one-line result to the team
-- [handoff](handoff.md): Hand a task you hold to a teammate with its state written down first
+- [handoff](handoff.md): Offer a task you hold to a teammate and release it only after they accept
 - [inbox](inbox.md): Conversation messages addressed to this window that are waiting on me
 - [lock](lock.md): Hold a shared resource (deploy, migration, environment) for a while
 - [note](note.md): Read, write or search the team's shared notes (decisions, runbooks, deploy state)

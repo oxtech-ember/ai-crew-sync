@@ -38,10 +38,9 @@ pub struct CreateTaskArgs {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct ListTasksArgs {
-    /// Filter by status: "open", "claimed", "done", "cancelled", or "any".
-    /// Defaults to all statuses. "open" includes tasks whose claim lapsed;
-    /// "claimed" is live claims only.
+    /// Defaults to any. open includes tasks whose claim lapsed. claimed is live claims only.
     #[serde(default)]
+    #[schemars(schema_with = "crate::model::task_status")]
     pub status: Option<String>,
     /// Only return tasks this session currently holds a live claim on.
     #[serde(default)]
@@ -69,7 +68,7 @@ pub struct ClaimTaskArgs {
     /// The task key to claim.
     pub key: String,
     /// How long your claim should hold before another agent may take over.
-    /// Defaults to 900 (15 minutes). Renew it if the work runs longer.
+    /// Defaults to 900 (15 minutes). Claim again before it ends if the work runs longer.
     #[serde(default)]
     pub lease_seconds: Option<i64>,
 }
@@ -94,8 +93,7 @@ pub struct CompleteTaskArgs {
 #[tool_router(router = tasks_router, vis = "pub")]
 impl Bus {
     #[tool(
-        description = "Add a task for the team. Use depends_on for prerequisites. Claim it \
-                       separately before starting work."
+        description = "Add a tracked task for the team. Most work needs only a message. Use depends_on for prerequisites and claim_task before you start."
     )]
     async fn create_task(
         &self,
@@ -150,8 +148,7 @@ impl Bus {
     }
 
     #[tool(
-        description = "Reserve a task for this chat. Check claimed before starting. Claiming it \
-                       again extends your lease."
+        description = "Reserve a task for this chat, or extend a claim you hold. Start only if claimed is true."
     )]
     async fn claim_task(
         &self,
@@ -207,7 +204,9 @@ impl Bus {
         Ok(Json(tasks::release_task(&self.db, &auth, &args.key).await?))
     }
 
-    #[tool(description = "Mark a task done and record the result for the team.")]
+    #[tool(
+        description = "Mark a task done and record the result for the team. Fails while another chat holds a live claim."
+    )]
     async fn complete_task(
         &self,
         ctx: RequestContext<rmcp::RoleServer>,

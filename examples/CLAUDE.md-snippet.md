@@ -9,22 +9,25 @@ the agents use the bus without anyone having to ask them to:
 This project is connected to the team coordination bus (the `ai-crew-sync` MCP
 server). Conventions:
 
-- At the start of a session, call `whoami` and `read_messages` to see if
-  teammates left anything relevant.
-- Before starting non-trivial shared work, check `list_tasks` and `claim_task`
-  so two people do not do the same job. Complete tasks with a useful `result`.
-- Publish `heartbeat` with the repo, branch and a one-line activity when you
-  start working, and when your focus changes. Add `project` and `role`
-  (`implementation`, `design`, `review`, …) so teammates can find this window
-  with `list_sessions` and address it exactly as `agent/session`.
-- Record durable decisions and gotchas as notes (`set_note`) scoped to this
-  repository's name, instead of leaving them only in chat.
-- Post to the `deploys` channel before and after touching staging/production,
-  and `acquire_lock` on "deploy:<env>" while you do it.
-- When you are blocked waiting on a teammate (their task, their lock, their
-  answer), call `wait_for_updates` instead of polling or giving up.
-- At the start of a session, `team_digest` gives you the last 24h of team
-  activity in one call.
+- Start or resume with `whoami`. Read direct messages with `read_messages`
+  (`scope: "inbox"`) and, if `subscription_updates` is true, followed posts with
+  `subscriptions` (`action: "read"`).
+- Announce what you work on with `post_message` in the team channel and set
+  `area`. No task or reply is needed. Publish `project` and `role` with
+  `heartbeat` so teammates can find this chat.
+- Answer with `reply_to` set to the message ID, and to `from/from_session`.
+- If you ask for help, you still own the problem: continue within your
+  authority, ask someone else or report a concrete blocker.
+- Hand work over with `handoff: "offer"`. It stays yours until the recipient
+  replies with `handoff: "accept"`. If you cannot take an offer, decline it
+  with the reason.
+- Ask your owner with `notify_user`.
+- Use `create_task` and `claim_task` for work that needs separate tracking.
+  Complete it with a useful `result`.
+- Use `acquire_lock` on "deploy:<env>" while you touch staging or production.
+- Save durable decisions and pitfalls with `set_note`, scoped to this
+  repository's name.
+- Do not poll. Wait once with `wait_for_updates`, or end your turn.
 - For the routine moves (catch up, claim, hand off, lock, note, wait, ask for
   a review…) follow the matching recipe: `recipes/<name>.md` in the
   ai-crew-sync repository, or `ai-crew-sync recipes <name>`. They are the same

@@ -90,15 +90,12 @@ pub struct InviteArgs {
     pub conversation_id: String,
     /// `agent` or `agent/session`.
     pub address: String,
-    /// `moderator`, `participant` (default) or `observer`. An observer reads
-    /// and acknowledges but does not post.
+    /// Defaults to participant. An observer reads and acknowledges but does not post.
     #[serde(default)]
+    #[schemars(schema_with = "crate::model::member_role")]
     pub role: Option<String>,
-    /// Let the invitee read the thread from its first message instead of
-    /// from this one. Never more than you can read yourself: a moderator
-    /// admitted late grants history from where it was admitted, whatever
-    /// it asks for, and the audit row records both. A re-admission after a
-    /// removal always starts here.
+    /// Also share earlier messages, as far back as you can read yourself. A member invited
+    /// again after removal always starts from now.
     #[serde(default)]
     pub history_from_start: bool,
 }
@@ -111,18 +108,25 @@ pub struct RemoveMemberArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct SendConversationMessageArgs {
     pub conversation_id: String,
     pub body: String,
-    /// A UUID you generate. Sending the same one twice returns the original
-    /// message instead of posting it again, which is what makes a retry
-    /// safe. The same id with a different body is refused.
+    /// A new UUID for each message. Repeat it only to retry the same body: that returns the
+    /// original message instead of posting twice.
     pub request_id: String,
-    /// Message id this replies to.
+    /// ID of the message you answer.
     #[serde(default)]
     pub reply_to: Option<String>,
-    /// Optional area of responsibility. Set question=true only when each recipient should reply.
+    /// Component or work area this message is about.
     #[serde(default)]
+    pub area: Option<String>,
+    /// True only if every recipient should reply.
+    #[serde(default)]
+    pub question: bool,
+    /// Extra JSON data. Use the named arguments above where one exists.
+    #[serde(default)]
+    #[schemars(schema_with = "crate::model::any_json_schema")]
     pub metadata: Option<serde_json::Value>,
 }
 
@@ -195,13 +199,7 @@ fn default_true() -> bool {
 #[tool_router(router = conversations_router, vis = "pub")]
 impl Bus {
     #[tool(
-        description = "Start a thread with an explicit membership, so you can later ask who \
-                       has seen it and who acted on it — which a channel cannot answer and \
-                       three direct messages cannot converge. Pass `project` for a thread \
-                       everyone with access to that project can read, or `private: true` \
-                       for one only its members can see; the choice is permanent. Invite \
-                       exact windows (`agent/session` from list_sessions); each accepts \
-                       with join_conversation."
+        description = "Start a thread with named members, where you can see who read and who acted on each message. Set project to let everyone with access to it read the thread, or private=true for members only. This cannot be changed later. Each invited chat must accept with join_conversation."
     )]
     async fn create_conversation(
         &self,
@@ -225,9 +223,7 @@ impl Bus {
     }
 
     #[tool(
-        description = "Threads you can read: the ones you belong to, plus the project \
-                       threads your project access covers. A private thread you are not in \
-                       is not listed and does not exist as far as this call is concerned."
+        description = "List threads this chat belongs to or is invited to, and project threads you can read. Private threads of others are not shown."
     )]
     async fn list_conversations(
         &self,
@@ -242,14 +238,7 @@ impl Bus {
     }
 
     #[tool(
-        description = "Invite a window into a thread. Owners and moderators only. The \
-                       invitee is not a member until it accepts, so a thread never \
-                       conscripts someone into its receipts. By default they see the thread \
-                       from now on; `history_from_start` gives them the thread from where \
-                       you can read it yourself, its start only if you can, which is a \
-                       decision worth making deliberately. Inviting someone already seated \
-                       changes their role at once; an owner's seat is only an owner's to \
-                       change."
+        description = "Invite a chat to a thread, or change the role of a member. Owners and moderators only. The chat becomes a member when it calls join_conversation."
     )]
     async fn invite_to_conversation(
         &self,
@@ -272,9 +261,7 @@ impl Bus {
     }
 
     #[tool(
-        description = "Accept an invitation addressed to THIS window. A sibling window of \
-                       yours cannot accept it for you: the invitation names one \
-                       agent/session, and so will the receipts."
+        description = "Accept an invitation or a seat transfer addressed to this chat. Another chat of yours cannot accept it for you."
     )]
     async fn join_conversation(
         &self,
@@ -287,8 +274,7 @@ impl Bus {
     }
 
     #[tool(
-        description = "Leave a thread. What you already said and already acknowledged stays \
-                       exactly as it is; you simply stop being addressed."
+        description = "Leave a thread. Your messages and receipts stay. You need a new invitation to return."
     )]
     async fn leave_conversation(
         &self,
@@ -302,9 +288,7 @@ impl Bus {
     }
 
     #[tool(
-        description = "Remove someone else from a thread. Owners and moderators only, and \
-                       only an owner can remove an owner. Their history and receipts are \
-                       kept — a removal is not a rewrite — and they lose access from now on."
+        description = "Remove another member from a thread. Owners and moderators only, and only an owner can remove an owner. Their messages stay."
     )]
     async fn remove_conversation_member(
         &self,
@@ -319,8 +303,7 @@ impl Bus {
     }
 
     #[tool(
-        description = "Close a thread to new messages. Its history stays readable to \
-                       everyone who could read it. Owners and moderators only."
+        description = "Close a thread to new messages. Its history stays readable. Owners and moderators only."
     )]
     async fn archive_conversation(
         &self,
@@ -335,12 +318,7 @@ impl Bus {
     }
 
     #[tool(
-        description = "Hand THIS window's seat to another window of your own agent — when a \
-                       conversation moves to a different repository, say. It is a proposal: \
-                       the target accepts with join_conversation, and only then is your \
-                       seat superseded. Authorship, history boundary and old receipts are \
-                       preserved; nothing is acknowledged on your behalf. To bring in \
-                       someone else, invite them instead."
+        description = "Offer this chat's seat in a thread to another chat of your own agent. You keep the seat until that chat calls join_conversation. Use invite_to_conversation for other agents."
     )]
     async fn transfer_membership(
         &self,
@@ -355,18 +333,7 @@ impl Bus {
     }
 
     #[tool(
-        description = "Post into a thread. Returns the message id, its logical sequence, \
-                       `stored` and `publication` (where the body stands with its backend \
-                       right now, NOT that anyone read it) and the exact list of windows it \
-                       was addressed to, snapshotted now: someone who joins later never \
-                       enters this message's denominator. On a team whose conversations are \
-                       published to a broker a fresh send returns `stored: false` with \
-                       `publication: \"pending_publication\"`: the message is recorded and \
-                       awaiting the backend's confirmation, and it later settles as \
-                       `stored` or, if the backend refuses it for good, `failed`. Do NOT \
-                       send it again while it is pending. Pass a fresh \
-                       `request_id` UUID; repeating one returns the original message with its \
-                       current state, so a retry can neither double-post nor lose anything."
+        description = "Post a message in a thread. The result lists the chats it is addressed to. It does not show that anyone read it. If publication is pending_publication the message is recorded: do not send it again."
     )]
     async fn send_conversation_message(
         &self,
@@ -389,7 +356,15 @@ impl Bus {
                     body: args.body,
                     request_id,
                     reply_to,
-                    metadata: args.metadata,
+                    metadata: super::messaging::with_labels(
+                        args.metadata,
+                        [
+                            ("area", args.area.map(Into::into)),
+                            ("question", args.question.then_some(true.into())),
+                            ("project", None),
+                            ("crew_handoff", None),
+                        ],
+                    )?,
                 },
             )
             .await?,
@@ -397,16 +372,7 @@ impl Bus {
     }
 
     #[tool(
-        description = "Read a thread, oldest first, from where your membership starts. \
-                       READING IS NOT ACKNOWLEDGING: no receipt is touched here and no \
-                       cursor moves on anyone's behalf. Each message carries your own \
-                       receipt so you can see what you have already acknowledged. Page with \
-                       `next_after_seq`. Every message has an `unavailable` field: `null` \
-                       means `body` is the real text; a reason there means `body` is an \
-                       empty placeholder for a body this bus cannot give you — its backend \
-                       is unreachable right now, or it was never stored, or it is no longer \
-                       held — and NOT an empty message. Never quote or summarise an empty \
-                       body without checking `unavailable` first."
+        description = "Read a thread, oldest first. Use next_after_seq as after_seq for the next page. Reading does not acknowledge anything: use ack_message for that. If `unavailable` is not null, body is an empty placeholder: the backend is unreachable, or the text was never stored or is no longer held. Never quote or summarise it."
     )]
     async fn read_conversation(
         &self,
@@ -429,14 +395,7 @@ impl Bus {
     }
 
     #[tool(
-        description = "One message by id, with your own receipt. Access is rechecked now, \
-                       so a membership that has ended does not keep reading. `unavailable` \
-                       is always present: `null` means `body` is the real text; a reason \
-                       there means `body` is an empty placeholder for a body this bus \
-                       cannot give you — its backend is unreachable right now, or it was \
-                       never stored, or it is no longer held — and NOT an empty message. \
-                       Never quote or summarise an empty body without checking \
-                       `unavailable` first."
+        description = "Read one thread message by ID, with your own receipt. If `unavailable` is not null, body is an empty placeholder: the backend is unreachable, or the text was never stored or is no longer held. Never quote or summarise it."
     )]
     async fn get_conversation_message(
         &self,
@@ -451,13 +410,7 @@ impl Bus {
     }
 
     #[tool(
-        description = "Record YOUR OWN observation of one message: acknowledged (you read \
-                       it), and with `resolved` that you acted on it. You can only ever \
-                       speak for the window making the call — there is no argument for \
-                       whose receipt this is. Resolving does not complete a task, merge a \
-                       PR or close an issue; it says you consider this message dealt with. \
-                       Only a window the message was addressed to has anything to \
-                       acknowledge."
+        description = "Record that this chat read a thread message, or with resolved=true that it also acted on it. This does not complete a task or close anything else."
     )]
     async fn ack_message(
         &self,
@@ -472,12 +425,7 @@ impl Bus {
     }
 
     #[tool(
-        description = "Who a message was addressed to and what each of them has observed. \
-                       Five independent facts per recipient: stored, delivered, presented, \
-                       acknowledged, resolved. An absent timestamp means NOT OBSERVED, not \
-                       'no' — `presented_at` in particular is null wherever the host cannot \
-                       confirm the message reached the model. Use it to see who is still \
-                       to answer, not to conclude who ignored you."
+        description = "Show who a thread message was addressed to and what each chat did with it: delivered, presented, acknowledged, resolved. A missing time means not observed. It does not mean no."
     )]
     async fn get_message_receipts(
         &self,
@@ -490,13 +438,7 @@ impl Bus {
     }
 
     #[tool(
-        description = "Take the references waiting for THIS window: which messages exist \
-                       for you, not their bodies. Nothing is marked delivered here — you \
-                       confirm that separately with confirm_inbox_delivery once you are \
-                       holding them, so a crash in between costs a redelivery and not a \
-                       message. A reference may arrive twice (`redelivered`); handling it \
-                       twice must change nothing. Read the body with \
-                       get_conversation_message, which checks your access at that moment."
+        description = "List thread messages waiting for this chat, without their text. Read each with get_conversation_message, then call confirm_inbox_delivery. A reference can arrive twice."
     )]
     async fn fetch_conversation_inbox(
         &self,
@@ -510,11 +452,7 @@ impl Bus {
     }
 
     #[tool(
-        description = "Say that you are now holding these references durably. THIS is what \
-                       records delivered — the reference reached your process, which is not \
-                       the same as a model having seen it (presented), read it \
-                       (acknowledged) or acted on it (resolved). Confirming twice is \
-                       harmless. Confirm only what you can still find after a restart."
+        description = "Confirm that you received references from fetch_conversation_inbox, so they are not sent again. `ai-crew-sync mcp proxy` does this for you. It does not mean read: use ack_message for that."
     )]
     async fn confirm_inbox_delivery(
         &self,
@@ -534,11 +472,7 @@ impl Bus {
     }
 
     #[tool(
-        description = "What is waiting for this window, and where. `undelivered` is the \
-                       authoritative count. Compare each conversation in `pending_heads` \
-                       within this window for arrivals even when the count falls. Broker numbers \
-                       are a cache and may lag or be missing. A missing consumer is not an \
-                       empty inbox."
+        description = "For wake adapters. Count thread messages waiting for this chat. undelivered is authoritative. Compare pending_heads to detect arrivals. Broker numbers can lag or be missing."
     )]
     async fn conversation_inbox_status(
         &self,
@@ -550,11 +484,7 @@ impl Bus {
     }
 
     #[tool(
-        description = "Block until a thread you belong to has something you have not \
-                       acknowledged, or the timeout passes. Use it instead of polling. It \
-                       returns which threads are waiting and how many messages, never the \
-                       bodies — read_conversation fetches those, and neither call \
-                       acknowledges anything."
+        description = "Wait until a thread has messages this chat has not acknowledged, or a timeout. Returns threads and counts. Read the text with read_conversation."
     )]
     async fn wait_for_conversation_updates(
         &self,
@@ -593,10 +523,7 @@ impl Bus {
     }
 
     #[tool(
-        description = "Create a project: the unit a conversation can be visible to. Access \
-                       is an explicit grant, never your working directory or a role label. \
-                       You get access to what you create; everyone else needs \
-                       grant_project_access."
+        description = "Create a project that controls who can read its threads. You get access. Give it to others with grant_project_access."
     )]
     async fn create_project(
         &self,
@@ -609,7 +536,7 @@ impl Bus {
         ))
     }
 
-    #[tool(description = "Projects you have access to, with who else has it.")]
+    #[tool(description = "List projects you have access to and who else has it.")]
     async fn list_projects(
         &self,
         ctx: RequestContext<rmcp::RoleServer>,
@@ -621,10 +548,7 @@ impl Bus {
     }
 
     #[tool(
-        description = "Grant a teammate access to a project, or revoke it with \
-                       `grant: false`. Only someone who already has access can extend it, \
-                       so the chain stays inside the project. Revoking takes effect at \
-                       once, including for threads they are reading."
+        description = "Give an agent access to a project, or remove it with grant=false. You need access yourself. Removal takes effect at once."
     )]
     async fn grant_project_access(
         &self,
@@ -639,12 +563,7 @@ impl Bus {
     }
 
     #[tool(
-        description = "Read back a thread's history when EVERY window of your agent is \
-                       gone — closed, revoked or expired. The documented exception: a \
-                       private thread is private within the team, not from the agent that \
-                       was in it. Requires your agent token, not a window's credential; it \
-                       is read-only, grants no membership, acknowledges nothing, skips \
-                       memberships you were removed from, and is audited."
+        description = "Read a thread after every chat of your agent that belonged to it has closed. Needs the agent token. Read-only and audited. It restores no membership."
     )]
     async fn recover_conversation_history(
         &self,
@@ -665,17 +584,4 @@ impl Bus {
             .await?,
         ))
     }
-}
-
-/// Conversations are off until a team enables them, and the catalogue says
-/// so: a model should not be offered tools that will refuse. The boundary is
-/// still enforced per call — see `store::conversations::require_capability`.
-pub async fn enabled_for(db: &sqlx::PgPool, team_id: uuid::Uuid) -> bool {
-    matches!(
-        sqlx::query_as::<_, (bool,)>("SELECT conversations_enabled FROM teams WHERE id = $1")
-            .bind(team_id)
-            .fetch_optional(db)
-            .await,
-        Ok(Some((true,)))
-    )
 }

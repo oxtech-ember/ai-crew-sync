@@ -1,7 +1,7 @@
 use sqlx::{AssertSqlSafe, PgPool};
 use uuid::Uuid;
 
-use super::{agent_id_by_name, channel_id_by_name, normalize_channel};
+use super::{channel_id_by_name, normalize_channel};
 use crate::{
     auth::AuthCtx,
     error::{BusError, BusResult},
@@ -98,13 +98,19 @@ pub async fn create_channel(
         None => None,
     };
 
-    let row: (Uuid, String, Option<String>, chrono::DateTime<chrono::Utc>) = sqlx::query_as(
+    let (name, topic, created_at, message_count): (
+        String,
+        Option<String>,
+        chrono::DateTime<chrono::Utc>,
+        i64,
+    ) = sqlx::query_as(
         r#"
         INSERT INTO channels (team_id, name, topic, created_by)
         VALUES ($1, $2, $3, $4)
         ON CONFLICT (team_id, name) DO UPDATE
             SET topic = COALESCE(EXCLUDED.topic, channels.topic)
-        RETURNING id, name, topic, created_at
+        RETURNING name, topic, created_at,
+                  (SELECT count(*) FROM messages m WHERE m.channel_id = channels.id)
         "#,
     )
     .bind(auth.team_id)
@@ -115,10 +121,10 @@ pub async fn create_channel(
     .await?;
 
     Ok(ChannelInfo {
-        name: row.1,
-        topic: row.2,
-        message_count: 0,
-        created_at: ts(row.3),
+        name,
+        topic,
+        message_count,
+        created_at: ts(created_at),
     })
 }
 
@@ -310,6 +316,9 @@ pub async fn post_message(
         ));
     }
 
+    let metadata = super::message_metadata(input.metadata)?;
+    let mut warning = None;
+
     let (channel_id, recipient_id, recipient_session, delivered_to) = match (
         &input.channel,
         &input.to,
@@ -368,7 +377,7 @@ pub async fn post_message(
         }
         (None, Some(to)) => {
             let (agent, session) = parse_address(to)?;
-            let id = agent_id_by_name(pool, auth.team_id, &agent).await?;
+            let id = recipient_id(pool, auth, &agent, &metadata).await?;
             // Talking to the window you are already in is a mistake worth
             // naming: nothing would ever read it, and a note or a channel is
             // what the caller actually wants.
@@ -389,26 +398,22 @@ pub async fn post_message(
                 Some(s) => format!("{agent}/{s}"),
                 None => agent.clone(),
             };
+            if let Some(s) = session.as_deref()
+                && !chat_seen(pool, id, s).await?
+            {
+                warning = Some(format!(
+                    "No chat has used the address {label} yet. The message is stored, but \
+                     check the address with list_sessions."
+                ));
+            }
             (None, Some(id), session, vec![label])
         }
     };
 
     // A reply must point at a message in the same team.
     if let Some(reply_to) = input.reply_to {
-        let exists: Option<(i64,)> =
-            sqlx::query_as("SELECT id FROM messages WHERE id = $1 AND team_id = $2")
-                .bind(reply_to)
-                .bind(auth.team_id)
-                .fetch_optional(pool)
-                .await?;
-        if exists.is_none() {
-            return Err(BusError::not_found(format!("message {reply_to}")));
-        }
+        require_message(pool, auth, reply_to).await?;
     }
-
-    let metadata_in = super::normalize_metadata(input.metadata);
-    super::check_metadata("message", metadata_in.as_ref())?;
-    let metadata = metadata_in.unwrap_or_else(|| serde_json::Value::Object(Default::default()));
 
     // Message + attachments commit together, so the NOTIFY that wakes
     // teammates only fires once everything is readable.
@@ -459,13 +464,74 @@ pub async fn post_message(
     Ok(PostMessageResult {
         message: row.into(),
         delivered_to,
+        warning,
     })
+}
+
+async fn require_message(pool: &PgPool, auth: &AuthCtx, id: i64) -> BusResult<()> {
+    let exists: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT FROM messages WHERE id = $1 AND team_id = $2)")
+            .bind(id)
+            .bind(auth.team_id)
+            .fetch_one(pool)
+            .await?;
+    exists
+        .then_some(())
+        .ok_or_else(|| BusError::not_found(format!("message {id}")))
+}
+
+/// Resolve a recipient that can still read. Withdrawing an offer must work
+/// after its recipient was disabled, or the area would stay locked.
+async fn recipient_id(
+    pool: &PgPool,
+    auth: &AuthCtx,
+    name: &str,
+    metadata: &serde_json::Value,
+) -> BusResult<Uuid> {
+    if name.starts_with(HUMAN_PREFIX) {
+        return Err(BusError::invalid(
+            "this address is a person, not an agent. Use notify_user",
+        ));
+    }
+    let id = super::agent_id_by_name(pool, auth.team_id, name).await?;
+    let active: bool = sqlx::query_scalar("SELECT disabled_at IS NULL FROM agents WHERE id = $1")
+        .bind(id)
+        .fetch_one(pool)
+        .await?;
+    if active || metadata["crew_handoff"] == "withdraw" {
+        Ok(id)
+    } else {
+        Err(BusError::invalid(format!(
+            "agent '{name}' is disabled and cannot read messages. Use list_agents to find \
+             another one"
+        )))
+    }
+}
+
+/// Has this chat left any trace on the bus? A miss is only worth a warning: a
+/// message to a chat that opens later is valid.
+async fn chat_seen(pool: &PgPool, agent: Uuid, session: &str) -> BusResult<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(SELECT FROM agent_presence WHERE agent_id = $1 AND session = $2)
+             OR EXISTS(SELECT FROM agent_sessions WHERE agent_id = $1 AND label = $2)
+             OR EXISTS(SELECT FROM read_cursors WHERE agent_id = $1 AND scope = ANY($3))
+             OR EXISTS(SELECT FROM messages WHERE sender_agent_id = $1 AND sender_session = $2)",
+    )
+    .bind(agent)
+    .bind(session)
+    .bind(vec![
+        cursor_scope("inbox", session),
+        cursor_scope("all", session),
+    ])
+    .fetch_one(pool)
+    .await?)
 }
 
 // ----------------------------------------------------------------- asking --
 
-/// The answer to a question DM: their explicit reply if there is one, else
-/// their first direct message to the asker after the question was sent.
+/// The answer to a question: a direct message linked to it with `reply_to`.
+/// Anything else from the same agent is not an answer. The panel and
+/// [`pending_questions`] use the same rule.
 pub async fn find_answer(
     pool: &PgPool,
     auth: &AuthCtx,
@@ -485,9 +551,10 @@ pub async fn find_answer(
            WHERE m.sender_agent_id = $1
              AND m.recipient_agent_id = $2
              AND m.id > $3
+             AND m.reply_to = $3
              AND (m.recipient_session IS NULL OR m.recipient_session = $4)
              AND ($5::text IS NULL OR COALESCE(m.sender_session, '') = $5)
-           ORDER BY (m.reply_to = $3) DESC NULLS LAST, m.id
+           ORDER BY m.id
            LIMIT 1"#
     )))
     .bind(target_id)
@@ -615,18 +682,23 @@ pub async fn read_messages(
     // to what is addressed to this one, or to the person.
     let session_filter = input.all_sessions;
 
-    let since: i64 = if input.only_new {
-        sqlx::query_as::<_, (i64,)>(
-            "SELECT last_message_id FROM read_cursors WHERE agent_id = $1 AND scope = $2",
+    // Direct messages have one position, the inbox one, whichever scope
+    // returns them. Otherwise a message read through `all` stays unread in
+    // the inbox and every hint keeps asking for it.
+    let inbox_key = Scope::Inbox.cursor_key_for(auth, input.all_sessions);
+    let (since, inbox_since): (i64, i64) = if input.only_new {
+        sqlx::query_as(
+            "SELECT COALESCE(max(last_message_id) FILTER (WHERE scope = $2), 0),
+                    COALESCE(max(last_message_id) FILTER (WHERE scope = $3), 0)
+               FROM read_cursors WHERE agent_id = $1 AND scope IN ($2, $3)",
         )
         .bind(auth.agent_id)
         .bind(&cursor_key)
-        .fetch_optional(pool)
+        .bind(&inbox_key)
+        .fetch_one(pool)
         .await?
-        .map(|r| r.0)
-        .unwrap_or(0)
     } else {
-        0
+        (0, 0)
     };
 
     // Two different pages. A cursor read (`only_new`) is a backlog drained
@@ -642,13 +714,16 @@ pub async fn read_messages(
             sqlx::query_as(AssertSqlSafe(format!(
                 r#"{MESSAGE_SELECT}
                    WHERE m.team_id = $1
-                     AND m.id > $2
-                     AND (m.channel_id IS NOT NULL
-                          OR (m.recipient_agent_id = $3
+                     AND m.id > LEAST($2, $7)
+                     AND CASE
+                         WHEN m.recipient_agent_id = $3
                               AND ($5::bool
                                    OR m.recipient_session IS NULL
-                                   OR m.recipient_session = $6))
-                          OR m.sender_agent_id = $3)
+                                   OR m.recipient_session = $6)
+                         THEN m.id > $7
+                         ELSE m.id > $2
+                              AND (m.channel_id IS NOT NULL OR m.sender_agent_id = $3)
+                         END
                    ORDER BY m.id {order}
                    LIMIT $4"#
             )))
@@ -658,6 +733,7 @@ pub async fn read_messages(
             .bind(limit)
             .bind(session_filter)
             .bind(&auth.session)
+            .bind(inbox_since)
             .fetch_all(pool)
             .await?
         }
@@ -696,13 +772,28 @@ pub async fn read_messages(
     };
 
     let truncated = rows.len() as i64 == limit;
+    // The newest message of this page that the inbox scope also returns.
+    let new_inbox = rows
+        .iter()
+        .filter(|r| {
+            r.recipient.as_deref() == Some(auth.agent_name.as_str())
+                && (session_filter
+                    || r.recipient_session
+                        .as_deref()
+                        .is_none_or(|s| s == auth.session))
+        })
+        .map(|r| r.id)
+        .max()
+        .unwrap_or(0);
     let mut messages: Vec<MessageInfo> = rows.into_iter().map(Into::into).collect();
     if !input.only_new {
         messages.reverse();
     }
 
-    let new_cursor = messages.iter().map(|m| m.id).max().unwrap_or(since);
-    if input.only_new && new_cursor > since {
+    // Never below the old position: a page can hold only direct messages
+    // older than the last channel message this chat read.
+    let new_cursor = messages.iter().map(|m| m.id).fold(since, i64::max);
+    if input.only_new && !messages.is_empty() {
         // The cursor is this window's. Advanced by a connection that has
         // been replaced, the live window never sees those messages: they
         // are "already read" by a process that is gone.
@@ -711,15 +802,16 @@ pub async fn read_messages(
         sqlx::query(
             r#"
             INSERT INTO read_cursors (agent_id, scope, last_message_id)
-            VALUES ($1, $2, $3)
+            SELECT $1, scope, max(id) FROM unnest($2::text[], $3::bigint[]) AS p(scope, id)
+            WHERE id > 0 GROUP BY scope ORDER BY scope
             ON CONFLICT (agent_id, scope) DO UPDATE
                 SET last_message_id = GREATEST(read_cursors.last_message_id, EXCLUDED.last_message_id),
                     updated_at = now()
             "#,
         )
         .bind(auth.agent_id)
-        .bind(&cursor_key)
-        .bind(new_cursor)
+        .bind(vec![&cursor_key, &inbox_key])
+        .bind(vec![new_cursor, new_inbox])
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
@@ -779,16 +871,18 @@ pub async fn unread_in_scope(
                 SELECT count(*)
                 FROM messages m
                 LEFT JOIN read_cursors c ON c.agent_id = $1 AND c.scope = $4
+                LEFT JOIN read_cursors i ON i.agent_id = $1 AND i.scope = $6
                 WHERE m.team_id = $2
-                  AND m.id > COALESCE(c.last_message_id, 0)
                   -- Only this session's own messages are excluded, so a
                   -- sibling window's announcement still counts.
                   AND NOT (m.sender_agent_id = $1 AND COALESCE(m.sender_session, '') = $3)
-                  AND ((m.channel_id IS NOT NULL
+                  AND ((m.id > COALESCE(c.last_message_id, 0)
+                        AND m.channel_id IS NOT NULL
                         -- An announcement counts whatever this session is
                         -- focused on, as it wakes the wait.
                         AND ($5::uuid IS NULL OR m.channel_id = $5 OR m.announce))
-                       OR (m.recipient_agent_id = $1
+                       OR (m.id > COALESCE(i.last_message_id, 0)
+                           AND m.recipient_agent_id = $1
                            AND (m.recipient_session IS NULL OR m.recipient_session = $3)))
                 "#,
             )
@@ -797,6 +891,7 @@ pub async fn unread_in_scope(
             .bind(&auth.session)
             .bind(&cursor)
             .bind(focus)
+            .bind(Scope::Inbox.cursor_key_for(auth, false))
             .fetch_one(pool)
             .await?
         }
@@ -844,7 +939,7 @@ pub async fn unread_in_scope(
 /// [`PENDING_QUESTION_HOURS`] that no answer has followed. Read state plays
 /// no part: reading a question does not answer it. The rule mirrors the
 /// asker's side (`find_answer`): a question counts as answered once this
-/// agent sent the asker a direct message after it, reaching the asking
+/// agent sent the asker a direct reply linked to it, reaching the asking
 /// window, and from the addressed window when the question named one.
 pub async fn pending_questions(pool: &PgPool, auth: &AuthCtx) -> BusResult<i64> {
     let count: i64 = sqlx::query_scalar(
@@ -861,7 +956,7 @@ pub async fn pending_questions(pool: &PgPool, auth: &AuthCtx) -> BusResult<i64> 
               SELECT 1 FROM messages a
               WHERE a.sender_agent_id = $1
                 AND a.recipient_agent_id = q.sender_agent_id
-                AND a.id > q.id
+                AND a.reply_to = q.id
                 AND (a.recipient_session IS NULL
                      OR a.recipient_session = COALESCE(q.sender_session, ''))
                 AND (q.recipient_session IS NULL
@@ -915,6 +1010,196 @@ pub async fn search_messages(
         scope: format!("search:{query}"),
         cursor,
         truncated,
+    })
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SubscriptionAction {
+    List,
+    Follow,
+    Unfollow,
+    Read,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+pub struct SubscriptionArgs {
+    pub action: SubscriptionAction,
+    /// Match the post's project, or its channel name when it has none. Case is ignored.
+    #[serde(default)]
+    pub project: String,
+    /// Match the post's area. Case is ignored.
+    #[serde(default)]
+    pub area: String,
+}
+
+#[derive(serde::Serialize, schemars::JsonSchema)]
+pub struct SubscriptionResult {
+    filters: Vec<serde_json::Value>,
+    messages: Vec<MessageInfo>,
+    more: bool,
+}
+
+pub async fn subscriptions(
+    pool: &PgPool,
+    a: &AuthCtx,
+    args: SubscriptionArgs,
+) -> BusResult<SubscriptionResult> {
+    use SubscriptionAction::*;
+    if a.session.is_empty() {
+        return Err(BusError::invalid("Subscriptions need a named chat"));
+    }
+    let (project, area) = (args.project.trim(), args.area.trim());
+    let mut tx = pool.begin().await?;
+    super::sessions::guard(&mut tx, a).await?;
+    let mut rows: Vec<MessageRow> = Vec::new();
+    match args.action {
+        Follow | Unfollow => {
+            if (project.is_empty() && area.is_empty()) || project.len() > 256 || area.len() > 256 {
+                return Err(BusError::invalid(
+                    "Specify a project or area, up to 256 bytes each",
+                ));
+            }
+            let sql = if matches!(args.action, Follow) {
+                "INSERT INTO crew_subscriptions (agent_id,session,project,area,last_id)
+                 SELECT $1,$2,$3,$4,(SELECT coalesce(max(id),0) FROM messages)
+                 WHERE NOT EXISTS(SELECT FROM crew_subscriptions WHERE agent_id=$1 AND session=$2
+                   AND lower(project)=lower($3) AND lower(area)=lower($4))
+                 ON CONFLICT DO NOTHING"
+            } else {
+                "DELETE FROM crew_subscriptions WHERE agent_id=$1 AND session=$2
+                   AND lower(project)=lower($3) AND lower(area)=lower($4)"
+            };
+            sqlx::query(sql)
+                .bind(a.agent_id)
+                .bind(&a.session)
+                .bind(project)
+                .bind(area)
+                .execute(&mut *tx)
+                .await?;
+        }
+        List | Read => {
+            if !project.is_empty() || !area.is_empty() {
+                return Err(BusError::invalid("Only follow and unfollow take filters"));
+            }
+        }
+    }
+    let filters = sqlx::query_scalar(
+        "SELECT jsonb_build_object('project',project,'area',area)
+        FROM crew_subscriptions WHERE agent_id=$1 AND session=$2 ORDER BY project,area FOR UPDATE",
+    )
+    .bind(a.agent_id)
+    .bind(&a.session)
+    .fetch_all(&mut *tx)
+    .await?;
+    let mut more = false;
+    if matches!(args.action, Read) {
+        rows=sqlx::query_as(AssertSqlSafe(format!("{MESSAGE_SELECT}
+            JOIN crew_updates u ON u.id=m.id WHERE u.agent_id=$1 AND u.session=$2 ORDER BY m.id LIMIT 21")))
+            .bind(a.agent_id).bind(&a.session).fetch_all(&mut *tx).await?;
+        more = rows.len() > 20;
+        rows.truncate(20);
+        if let Some(last) = rows.last() {
+            sqlx::query("UPDATE crew_subscriptions SET last_id=greatest(last_id,$3) WHERE agent_id=$1 AND session=$2")
+                .bind(a.agent_id).bind(&a.session).bind(last.id).execute(&mut *tx).await?;
+        }
+    }
+    tx.commit().await?;
+    Ok(SubscriptionResult {
+        filters,
+        messages: rows.into_iter().map(Into::into).collect(),
+        more,
+    })
+}
+
+pub async fn pending(pool: &PgPool, a: &AuthCtx) -> BusResult<(bool, bool)> {
+    Ok(sqlx::query_as("SELECT EXISTS(SELECT FROM messages m WHERE m.recipient_agent_id=$1
+        AND (m.recipient_session IS NULL OR m.recipient_session=$2)
+        AND m.id>coalesce((SELECT last_message_id FROM read_cursors WHERE agent_id=$1 AND scope=$3),0)),
+        EXISTS(SELECT FROM crew_updates WHERE agent_id=$1 AND session=$2)")
+        .bind(a.agent_id).bind(&a.session).bind(cursor_scope("inbox",&a.session)).fetch_one(pool).await?)
+}
+
+/// Sender names of people. Their replies arrive from `human:<handle>`.
+pub const HUMAN_PREFIX: &str = "human:";
+
+/// Text for the agent's owner. `to` is `None` for the owner, whoever it is, or
+/// the `human:` address being answered, which must be that owner.
+pub async fn notify_owner(
+    pool: &PgPool,
+    auth: &AuthCtx,
+    to: Option<&str>,
+    body: &str,
+    kind: &str,
+    reply_to: Option<i64>,
+) -> BusResult<PostMessageResult> {
+    let bot =
+        crate::mattermost::bot().ok_or_else(|| BusError::invalid("Mattermost is disabled"))?;
+    let label = match kind {
+        "info" => "Сообщение",
+        "question" => "Вопрос",
+        "blocker" => "Нужна помощь",
+        _ => return Err(BusError::invalid("Use info, question or blocker")),
+    };
+    if auth.session.is_empty() || body.trim().is_empty() || body.len() > 12000 {
+        return Err(BusError::invalid(
+            "A named chat and 1–12000 bytes of text are required",
+        ));
+    }
+    if let Some(id) = reply_to {
+        require_message(pool, auth, id).await?;
+    }
+    let project = super::presence::labels_of(pool, auth)
+        .await?
+        .0
+        .filter(|name| !name.is_empty())
+        .map(|name| format!(" / {name}"))
+        .unwrap_or_default();
+    let mut tx = pool.begin().await?;
+    super::sessions::guard(&mut tx, auth).await?;
+    let (link,channel,handle):(Uuid,String,String)=sqlx::query_as("SELECT l.id,l.channel,u.handle FROM agents a JOIN team_users u ON u.id=a.owner_id
+      JOIN mm_links l ON l.owner_id=u.id WHERE a.id=$1 AND a.team_id=$2 AND a.disabled_at IS NULL FOR SHARE OF a,l")
+      .bind(auth.agent_id).bind(auth.team_id).fetch_optional(&mut *tx).await?.ok_or_else(||BusError::invalid("The agent owner must link Mattermost in the personal panel"))?;
+    let name = format!("{HUMAN_PREFIX}{handle}");
+    if to.is_some_and(|to| to != name) {
+        return Err(BusError::invalid(format!(
+            "an agent can only write to its owner, {name}. Ask that person's agent instead"
+        )));
+    }
+    let person: Uuid = sqlx::query_scalar(
+        "INSERT INTO agents(team_id,name,disabled_at) VALUES($1,$2,now())
+       ON CONFLICT(team_id,name) DO UPDATE SET name=excluded.name RETURNING id",
+    )
+    .bind(auth.team_id)
+    .bind(&name)
+    .fetch_one(&mut *tx)
+    .await?;
+    let id:i64=sqlx::query_scalar("INSERT INTO messages(team_id,sender_agent_id,sender_session,recipient_agent_id,body,metadata,reply_to) VALUES($1,$2,$3,$4,$5,$6,$7) RETURNING id")
+      .bind(auth.team_id).bind(auth.agent_id).bind(&auth.session).bind(person).bind(body).bind(serde_json::json!({"type":kind})).bind(reply_to).fetch_one(&mut *tx).await?;
+    let row: MessageRow = sqlx::query_as(AssertSqlSafe(format!("{MESSAGE_SELECT} WHERE m.id=$1")))
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await?;
+    let root = bot
+        .send(
+            &channel,
+            &format!(
+                "**{label} · {}{}**\n`{}/{}`\n\n{body}\n\n_Ответьте в ветке этого сообщения._",
+                auth.team_slug, project, auth.agent_name, auth.session
+            ),
+        )
+        .await?;
+    sqlx::query("INSERT INTO mm_threads(root,link_id,question) VALUES($1,$2,$3)")
+        .bind(root)
+        .bind(link)
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(PostMessageResult {
+        message: row.into(),
+        delivered_to: vec![name],
+        warning: None,
     })
 }
 
@@ -972,176 +1257,4 @@ mod tests {
         assert_eq!(cursor_scope_for("inbox", "", false), "inbox");
         assert_eq!(cursor_scope_for("all", "", false), "all");
     }
-}
-
-#[derive(serde::Deserialize, schemars::JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum SubscriptionAction {
-    List,
-    Follow,
-    Unfollow,
-    Read,
-}
-
-#[derive(serde::Deserialize, schemars::JsonSchema)]
-pub struct SubscriptionArgs {
-    pub action: SubscriptionAction,
-    /// Match metadata.project, or the channel name when the post has no project.
-    #[serde(default)]
-    pub project: String,
-    /// Component name from metadata.area.
-    #[serde(default)]
-    pub area: String,
-}
-
-#[derive(serde::Serialize, schemars::JsonSchema)]
-pub struct SubscriptionResult {
-    filters: Vec<serde_json::Value>,
-    messages: Vec<MessageInfo>,
-    more: bool,
-}
-
-pub async fn subscriptions(
-    pool: &PgPool,
-    a: &AuthCtx,
-    args: SubscriptionArgs,
-) -> BusResult<SubscriptionResult> {
-    use SubscriptionAction::*;
-    if a.session.is_empty() {
-        return Err(BusError::invalid("Subscriptions need a named chat"));
-    }
-    let (project, area) = (args.project.trim(), args.area.trim());
-    let mut tx = pool.begin().await?;
-    super::sessions::guard(&mut tx, a).await?;
-    let mut rows: Vec<MessageRow> = Vec::new();
-    match args.action {
-        Follow | Unfollow => {
-            if (project.is_empty() && area.is_empty()) || project.len() > 256 || area.len() > 256 {
-                return Err(BusError::invalid(
-                    "Specify a project or area, up to 256 bytes each",
-                ));
-            }
-            let sql = if matches!(args.action, Follow) {
-                "INSERT INTO crew_subscriptions (agent_id,session,project,area,last_id)
-                 VALUES ($1,$2,$3,$4,(SELECT coalesce(max(id),0) FROM messages))
-                 ON CONFLICT DO NOTHING"
-            } else {
-                "DELETE FROM crew_subscriptions WHERE agent_id=$1 AND session=$2 AND project=$3 AND area=$4"
-            };
-            sqlx::query(sql)
-                .bind(a.agent_id)
-                .bind(&a.session)
-                .bind(project)
-                .bind(area)
-                .execute(&mut *tx)
-                .await?;
-        }
-        List | Read => {
-            if !project.is_empty() || !area.is_empty() {
-                return Err(BusError::invalid("Only follow and unfollow take filters"));
-            }
-        }
-    }
-    let filters = sqlx::query_scalar(
-        "SELECT jsonb_build_object('project',project,'area',area)
-        FROM crew_subscriptions WHERE agent_id=$1 AND session=$2 ORDER BY project,area FOR UPDATE",
-    )
-    .bind(a.agent_id)
-    .bind(&a.session)
-    .fetch_all(&mut *tx)
-    .await?;
-    let mut more = false;
-    if matches!(args.action, Read) {
-        rows=sqlx::query_as(AssertSqlSafe(format!("{MESSAGE_SELECT}
-            JOIN crew_updates u ON u.id=m.id WHERE u.agent_id=$1 AND u.session=$2 ORDER BY m.id LIMIT 21")))
-            .bind(a.agent_id).bind(&a.session).fetch_all(&mut *tx).await?;
-        more = rows.len() > 20;
-        rows.truncate(20);
-        if let Some(last) = rows.last() {
-            sqlx::query("UPDATE crew_subscriptions SET last_id=greatest(last_id,$3) WHERE agent_id=$1 AND session=$2")
-                .bind(a.agent_id).bind(&a.session).bind(last.id).execute(&mut *tx).await?;
-        }
-    }
-    tx.commit().await?;
-    Ok(SubscriptionResult {
-        filters,
-        messages: rows.into_iter().map(Into::into).collect(),
-        more,
-    })
-}
-
-pub async fn pending(pool: &PgPool, a: &AuthCtx) -> BusResult<(bool, bool)> {
-    Ok(sqlx::query_as("SELECT EXISTS(SELECT FROM messages m WHERE m.recipient_agent_id=$1
-        AND (m.recipient_session IS NULL OR m.recipient_session=$2)
-        AND m.id>coalesce((SELECT last_message_id FROM read_cursors WHERE agent_id=$1 AND scope=$3),0)),
-        EXISTS(SELECT FROM crew_updates WHERE agent_id=$1 AND session=$2)")
-        .bind(a.agent_id).bind(&a.session).bind(cursor_scope("inbox",&a.session)).fetch_one(pool).await?)
-}
-
-/// The reserved address is also usable by clients with a cached tool list.
-pub async fn notify_owner(
-    pool: &PgPool,
-    auth: &AuthCtx,
-    body: &str,
-    kind: &str,
-) -> BusResult<PostMessageResult> {
-    let bot =
-        crate::mattermost::bot().ok_or_else(|| BusError::invalid("Mattermost is disabled"))?;
-    let label = match kind {
-        "info" => "Сообщение",
-        "question" => "Вопрос",
-        "blocker" => "Нужна помощь",
-        _ => return Err(BusError::invalid("Use info, question or blocker")),
-    };
-    if auth.session.is_empty() || body.trim().is_empty() || body.len() > 12000 {
-        return Err(BusError::invalid(
-            "A named chat and 1–12000 bytes of text are required",
-        ));
-    }
-    let project = super::presence::labels_of(pool, auth)
-        .await?
-        .0
-        .filter(|name| !name.is_empty())
-        .map(|name| format!(" / {name}"))
-        .unwrap_or_default();
-    let mut tx = pool.begin().await?;
-    super::sessions::guard(&mut tx, auth).await?;
-    let (link,channel,handle):(Uuid,String,String)=sqlx::query_as("SELECT l.id,l.channel,u.handle FROM agents a JOIN team_users u ON u.id=a.owner_id
-      JOIN mm_links l ON l.owner_id=u.id WHERE a.id=$1 AND a.team_id=$2 AND a.disabled_at IS NULL FOR SHARE OF a,l")
-      .bind(auth.agent_id).bind(auth.team_id).fetch_optional(&mut *tx).await?.ok_or_else(||BusError::invalid("The agent owner must link Mattermost in the personal panel"))?;
-    let name = format!("human:{handle}");
-    let person: Uuid = sqlx::query_scalar(
-        "INSERT INTO agents(team_id,name,disabled_at) VALUES($1,$2,now())
-       ON CONFLICT(team_id,name) DO UPDATE SET name=excluded.name RETURNING id",
-    )
-    .bind(auth.team_id)
-    .bind(&name)
-    .fetch_one(&mut *tx)
-    .await?;
-    let id:i64=sqlx::query_scalar("INSERT INTO messages(team_id,sender_agent_id,sender_session,recipient_agent_id,body,metadata) VALUES($1,$2,$3,$4,$5,$6) RETURNING id")
-      .bind(auth.team_id).bind(auth.agent_id).bind(&auth.session).bind(person).bind(body).bind(serde_json::json!({"type":kind})).fetch_one(&mut *tx).await?;
-    let row: MessageRow = sqlx::query_as(AssertSqlSafe(format!("{MESSAGE_SELECT} WHERE m.id=$1")))
-        .bind(id)
-        .fetch_one(&mut *tx)
-        .await?;
-    let root = bot
-        .send(
-            &channel,
-            &format!(
-                "**{label} · {}{}**\n`{}/{}`\n\n{body}\n\n_Ответьте в ветке этого сообщения._",
-                auth.team_slug, project, auth.agent_name, auth.session
-            ),
-        )
-        .await?;
-    sqlx::query("INSERT INTO mm_threads(root,link_id,question) VALUES($1,$2,$3)")
-        .bind(root)
-        .bind(link)
-        .bind(id)
-        .execute(&mut *tx)
-        .await?;
-    tx.commit().await?;
-    Ok(PostMessageResult {
-        message: row.into(),
-        delivered_to: vec![name],
-    })
 }

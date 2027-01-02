@@ -76,6 +76,42 @@ pub fn check_metadata(field: &str, metadata: Option<&serde_json::Value>) -> BusR
     Ok(())
 }
 
+/// Metadata of a message or a conversation message, ready to store.
+///
+/// The keys the bus acts on are checked, because a misspelled one is stored
+/// without effect and the sender believes that it asked or handed over.
+pub fn message_metadata(metadata: Option<serde_json::Value>) -> BusResult<serde_json::Value> {
+    let metadata = normalize_metadata(metadata);
+    check_metadata("message", metadata.as_ref())?;
+    let mut value = metadata.unwrap_or_else(|| serde_json::json!({}));
+    let Some(map) = value.as_object_mut() else {
+        return Ok(value);
+    };
+    if let Some(question) = map.get_mut("question") {
+        // Some clients send every value as text.
+        match question.as_str() {
+            Some("true") => *question = true.into(),
+            Some("false") => *question = false.into(),
+            _ => {}
+        }
+        if !question.is_boolean() {
+            return Err(BusError::invalid("metadata.question must be true or false"));
+        }
+    }
+    for key in map.keys().filter(|k| *k != "crew_handoff") {
+        let plain: String = key.chars().filter(char::is_ascii_alphanumeric).collect();
+        if matches!(
+            plain.to_ascii_lowercase().as_str(),
+            "crewhandoff" | "handoff"
+        ) {
+            return Err(BusError::invalid(format!(
+                "metadata.{key} has no effect. Use the handoff argument, or metadata.crew_handoff"
+            )));
+        }
+    }
+    Ok(value)
+}
+
 /// Trim a free-text field and reject it when it exceeds `max` bytes.
 /// Returns the trimmed value so callers store exactly what was validated.
 pub fn check_text(field: &str, value: &str, max: usize) -> BusResult<String> {

@@ -1,17 +1,20 @@
 <!-- Generated from recipes/handoff.md by `make recipes`; edit the recipe. -->
-# handoff: Hand a task you hold to a teammate with its state written down first
+# handoff: Offer a task you hold to a teammate and release it only after they accept
 
 Arguments, when the user gives any: <task-key> <agent[/session]> [what is left]
 
-Pass my task to a teammate so the work continues without a meeting.
+Offer my task to a teammate so the work continues without a meeting.
 
 Input: the user's request, in their words
 
 Steps:
 1. The first word is the task key, the second the teammate (`agent` or `agent/session`); the rest, if any, is what is left to do. Check the teammate exists with `list_agents` (and the session with `list_sessions` when given); if not, ask me instead of guessing.
 2. Call `get_task` and confirm I hold it. If I do not, say who does and stop.
-3. Write the state down first: call `set_note` with `scope` = `handoff` and `key` = the task key exactly as it is (a task key keeps its case and may be longer than a note scope allows, so it goes in the note key, never the scope), and a value with three parts: what is done (from this session), what is left (from the input, or ask me), and where things are (branch, PR, files). Show me the value before writing it if anything in it is a guess. If the write fails, stop here and tell me: nothing is released without its state written down.
-4. Then release: `release_task` with the key.
-5. Then point: `post_message` with `to` = the teammate and a body that names the task key, says I released it, and tells them to read the note (`get_note` with scope `handoff` and key `<task key>`) and claim it.
+3. Write the state down: call `set_note` with `scope` = `handoff`, `key` = the task key exactly as it is, and a value with three parts: what is done, what is left (from the input, or ask me), and where things are (branch, PR, files). Show me the value first if anything in it is a guess. If the write fails, stop here and tell me.
+4. Offer it: `post_message` with `to` = the teammate, `handoff: "offer"`, `area` = the task key (shorten it to 120 characters if needed), and a body that names the task and the note (`get_note`, scope `handoff`, key `<task key>`).
+5. Wait once with `wait_for_updates` (`scope: "inbox"`, `kinds: ["message"]`), then `read_messages` with `scope: "inbox"`.
+   - `crew_handoff: "accept"` in reply to the offer: call `release_task`, then tell the teammate with `post_message` that the task is free to claim.
+   - `decline`: tell me the reason. The task stays mine.
+   - No answer: the task and the claim stay mine. Tell me the offer is pending and how to take it back (`handoff: "withdraw"` with `reply_to` = the offer id).
 
-Confirm with the note reference, the release, and the message id. Order matters: note, release, message, so the pointer never arrives before the state.
+Confirm with the note reference, the offer's message id and who is responsible now. Never release the task before an acceptance.

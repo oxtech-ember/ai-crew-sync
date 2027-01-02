@@ -1327,9 +1327,7 @@ pub async fn send(
     if body.is_empty() {
         return Err(BusError::invalid("a message body is required"));
     }
-    let metadata = crate::store::normalize_metadata(input.metadata);
-    crate::store::check_metadata("message", metadata.as_ref())?;
-    let metadata = metadata.unwrap_or_else(|| serde_json::Value::Object(Default::default()));
+    let metadata = crate::store::message_metadata(input.metadata)?;
 
     let mut tx = pool.begin().await?;
     crate::store::sessions::guard(&mut tx, auth).await?;

@@ -65,7 +65,8 @@ def initialize(token):
 
 def check_tool_help(token):
     tools = {t["name"]: t for t in mcp_result(token, "tools/list", {})["tools"]}
-    assert len(tools) >= 34 and all(t["description"].strip() for t in tools.values())
+    assert "register_session" not in tools  # callable, not offered to a model
+    assert len(tools) >= 30 and all(t["description"].strip() for t in tools.values())
     assert "agent/session" in tools["post_message"]["description"]
     assert "all its chats" in tools["search_messages"]["description"]
     assert "other chats" in tools["read_messages"]["inputSchema"]["properties"]["all_sessions"]["description"]

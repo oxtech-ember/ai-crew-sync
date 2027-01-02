@@ -188,7 +188,7 @@ if os.getenv("BUS_MATTERMOST_URL") == "http://127.0.0.1:19274":
     import threading
     import time
 
-    posts = {}
+    posts, sent = {}, []
     dm = uuid.uuid4().hex
 
     class Bot(http.server.BaseHTTPRequestHandler):
@@ -210,7 +210,8 @@ if os.getenv("BUS_MATTERMOST_URL") == "http://127.0.0.1:19274":
             data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             assert self.path == "/api/v4/posts" and data["channel_id"] == dm
             assert "build/phone" in data["message"]
-            self.respond({"id": dm})
+            sent.append(data)
+            self.respond({"id": dm if len(sent) == 1 else dm[:-1] + str(len(sent))})
 
     def post(key, text, root="", user="owner"):
         posts[key] = dict(id=dm + key, channel_id=dm, root_id=root, user_id=user,
@@ -240,6 +241,12 @@ if os.getenv("BUS_MATTERMOST_URL") == "http://127.0.0.1:19274":
         assert [(m["from"],m["body"],m["reply_to"]) for m in msgs] == [
             ("human:lead","yes",question["message"]["id"])]
         assert not mcp("build", "read_messages", "other", **inbox)["messages"]
+        # An ordinary reply to the person reaches Mattermost too.
+        before = len(sent)
+        back = mcp("build", "post_message", "phone", to="human:lead", body="Thanks",
+                   reply_to=msgs[0]["id"])
+        assert back["message"]["reply_to"] == msgs[0]["id"] and len(sent) == before + 1
+        mcp("build", "post_message", "phone", to="human:other", body="Hi", refused=True)
         request("/admin", {"op":"mattermost", "disconnect":True}, headers)
         mcp("build", "notify_user", "phone", message="Ready?", refused=True)
         server.shutdown()

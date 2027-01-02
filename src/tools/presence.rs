@@ -13,8 +13,9 @@ use crate::{
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct HeartbeatArgs {
-    /// One of "active", "idle", "busy", "blocked". Defaults to "active".
+    /// Defaults to active.
     #[serde(default)]
+    #[schemars(schema_with = "crate::model::presence_status")]
     pub status: Option<String>,
     /// Repository you are working in, e.g. "acme/api".
     #[serde(default)]
@@ -38,41 +39,51 @@ pub struct HeartbeatArgs {
     /// Defaults to 600 (10 minutes).
     #[serde(default)]
     pub ttl_seconds: Option<i64>,
+    // The rest is for proxies, hooks and wake adapters. The server accepts it,
+    // but the schema leaves it out: a model has nothing true to put there.
     /// Report attending during a turn, waiting during a wait, or idle after the turn. Leave
     /// this to the client if unsure. An empty string clears it.
     #[serde(default)]
+    #[schemars(skip)]
     pub attention: Option<String>,
     /// True when this heartbeat accompanies a tool call by the chat's
     /// model: stamps `last_tool_at`. Proxies set it; keepalives must not.
     #[serde(default)]
+    #[schemars(skip)]
     pub tool_activity: bool,
     /// Name of the client feature that can wake this chat. An empty string clears it. Only set
     /// this if the feature is running.
     #[serde(default)]
+    #[schemars(skip)]
     pub wake: Option<String>,
     /// How long the `wake` announcement stands unless renewed (30-86400,
     /// default 3600).
     #[serde(default)]
+    #[schemars(skip)]
     pub wake_ttl_seconds: Option<i64>,
     /// How many milliseconds ago `attention` was observed, when it is
     /// reported late. The bus keeps only the newest observation, so a late
     /// report never overwrites a newer one. Omit for "now".
     #[serde(default)]
+    #[schemars(skip)]
     pub attention_observed_ms_ago: Option<i64>,
     /// An opaque marker the wake mechanism chooses (at most 128 bytes),
     /// stored with its `wake` announcement; a withdrawal (`wake: ""`) with
     /// the same token clears only its own announcement.
     #[serde(default)]
+    #[schemars(skip)]
     pub wake_token: Option<String>,
     /// For a wake mechanism only: what its last attempt to wake this chat
     /// came to, "requested", "confirmed" or "failed". Never a message
     /// receipt.
     #[serde(default)]
+    #[schemars(skip)]
     pub wake_result: Option<String>,
     /// Renew the presence lease and labels but leave `status` as it is.
     /// For a process that is merely alive (a proxy keepalive), so it never
     /// overwrites what the chat's hooks or model said.
     #[serde(default)]
+    #[schemars(skip)]
     pub refresh_only: bool,
 }
 

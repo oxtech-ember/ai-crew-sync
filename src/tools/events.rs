@@ -20,41 +20,49 @@ use crate::{
 const DEFAULT_TIMEOUT_SECS: i64 = 25;
 const MAX_TIMEOUT_SECS: i64 = 55;
 
+/// What a wait can be narrowed to. An enum, so that a kind that does not exist
+/// is refused instead of waiting for something that never comes.
+#[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum WaitKind {
+    Message,
+    Task,
+    Lock,
+    Note,
+}
+
+impl WaitKind {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Message => "message",
+            Self::Task => "task",
+            Self::Lock => "lock",
+            Self::Note => "note",
+        }
+    }
+}
+
 #[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct WaitArgs {
-    /// How long to wait before giving up, in seconds (5-55 on the bus,
-    /// default 25; kept under a minute so HTTP intermediaries do not cut the
-    /// call). Through `ai-crew-sync mcp proxy` it may be up to 1800: the
-    /// proxy keeps waiting on the bus for you, so one call covers a long idle
-    /// stretch instead of one model turn per minute.
+    /// Seconds to wait, 5-55 (default 25). Up to 1800 through `ai-crew-sync mcp proxy`.
     #[serde(default)]
     pub timeout_seconds: Option<i64>,
-    /// Restrict to certain event kinds: any of "message", "task", "lock",
-    /// "note". Omit to wake on anything relevant to you.
+    /// Event kinds to wake on. Omit for all.
     #[serde(default)]
-    pub kinds: Option<Vec<String>>,
-    /// Wake on channel messages from every channel, not only the one this
-    /// session works in. Ignored when your session has no matching channel,
-    /// where every channel already wakes you. Direct messages, tasks, locks
-    /// and notes always wake you either way.
+    pub kinds: Option<Vec<WaitKind>>,
+    /// Wake on every channel, not only this chat's default channel.
     #[serde(default)]
     pub all_channels: bool,
-    /// `resume_from` from your previous wait_for_updates. Task, lock and note
-    /// changes after that position are reported at once, so waiting again
-    /// never loses what happened between two calls. Omit on a first wait.
+    /// resume_from of your previous wait. Reports task, lock and note changes made since then.
+    /// Omit on a first wait.
     #[serde(default)]
     pub since: Option<String>,
-    /// Which messages to wait for, with the same values and the same read
-    /// cursor as `read_messages`: "all" (the default), "inbox" (direct
-    /// messages to this session or to you), or a channel name. With "all",
-    /// channel chatter is still narrowed to this session's channel unless
-    /// `all_channels` is set. Use the scope
-    /// you will read with: a wait on "inbox" ignores unread channel chatter,
-    /// which a default wait reports at once. Only messages are narrowed;
-    /// tasks, locks and notes still wake you unless `kinds` leaves them out.
+    /// Messages to wait for, with the same values as read_messages: inbox, a channel name or
+    /// all (default). It does not narrow tasks, locks and notes. Use kinds for those.
     #[serde(default)]
     pub scope: Option<String>,
-    /// Also wake for new posts matching this chat's subscriptions, even outside scope.
+    /// Also wake on posts that match this chat's subscriptions.
     #[serde(default)]
     pub subscriptions: bool,
 }
@@ -329,9 +337,7 @@ fn push_overflow(events: &mut Vec<WaitEvent>, replay: &Replay) {
 #[tool_router(router = events_router, vis = "pub")]
 impl Bus {
     #[tool(
-        description = "Wait once for matching events or a timeout. For direct messages use \
-                       scope=inbox and kinds=[\"message\"], then call read_messages with \
-                       scope=inbox. Add subscriptions=true for followed posts. Waiting ends when this call returns."
+        description = "Wait once for new events, then return. For direct messages use scope=inbox and kinds=[\"message\"], then call read_messages. Add subscriptions=true for followed posts. Do not call it in a loop: each call costs a turn."
     )]
     async fn wait_for_updates(
         &self,
@@ -345,7 +351,7 @@ impl Bus {
             .clamp(5, MAX_TIMEOUT_SECS);
         let kind_filter: Option<Vec<String>> = args
             .kinds
-            .map(|ks| ks.into_iter().map(|k| k.trim().to_lowercase()).collect());
+            .map(|ks| ks.into_iter().map(|k| k.name().to_owned()).collect());
         let wants = |kind: &str| {
             kind_filter
                 .as_ref()

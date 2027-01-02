@@ -14,6 +14,23 @@ pub fn any_json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
     schemars::json_schema!({})
 }
 
+/// A string input limited to the listed values. The server still reports a bad
+/// value in its own words, because not every client validates arguments.
+macro_rules! choices {
+    ($($name:ident: $($value:literal),+;)+) => {$(
+        pub fn $name(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+            schemars::json_schema!({"type": "string", "enum": [$($value),+]})
+        }
+    )+};
+}
+choices! {
+    notice_kind: "info", "question", "blocker";
+    presence_status: "active", "idle", "busy", "blocked";
+    task_status: "open", "claimed", "done", "cancelled", "any";
+    member_role: "moderator", "participant", "observer";
+    handoff_step: "offer", "accept", "decline", "withdraw";
+}
+
 pub fn ts(dt: chrono::DateTime<chrono::Utc>) -> String {
     dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
 }
@@ -317,6 +334,9 @@ pub struct PostMessageResult {
     pub message: MessageInfo,
     /// Addresses selected for delivery. This does not confirm that anyone read the message.
     pub delivered_to: Vec<String>,
+    /// Something about the address worth checking. The message is stored either way.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub warning: Option<String>,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]

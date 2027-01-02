@@ -566,16 +566,11 @@ async fn tools_are_advertised_with_schemas() {
         "claim_next_task",
         "complete_task",
         "release_task",
-        "renew_task_lease",
         "list_tasks",
         "get_task",
         "heartbeat",
         "list_agents",
         "list_sessions",
-        "register_session",
-        "resume_session",
-        "renew_session",
-        "revoke_session",
         "set_note",
         "get_note",
         "list_notes",
@@ -614,12 +609,10 @@ async fn tools_are_advertised_with_schemas() {
         "get_message_receipts",
         "fetch_conversation_inbox",
         "confirm_inbox_delivery",
-        "conversation_inbox_status",
         "wait_for_conversation_updates",
         "create_project",
         "list_projects",
         "grant_project_access",
-        "recover_conversation_history",
     ];
     for hidden in optional {
         assert!(
@@ -648,6 +641,19 @@ async fn tools_are_advertised_with_schemas() {
             "with the capability on, {shown} is advertised"
         );
     }
+    // Plumbing for clients and wake adapters: callable, never offered.
+    for unlisted in [
+        "register_session",
+        "resume_session",
+        "renew_session",
+        "revoke_session",
+        "renew_task_lease",
+        "conversation_inbox_status",
+        "recover_conversation_history",
+    ] {
+        assert!(!names2.iter().any(|n| n == unlisted), "{unlisted}");
+    }
+    call(&client2, "conversation_inbox_status", json!({})).await;
     let _ = client2.cancel().await;
     let _ = client.cancel().await;
 }
@@ -1549,8 +1555,8 @@ async fn ask_agent_returns_the_teammates_answer() {
         "answered by event, not by timeout (took {elapsed:?})"
     );
 
-    // Timeout path: no answer in time, then resume picks up a late answer
-    // that was sent without reply_to (lenient matching).
+    // Timeout path: no answer in time, then resume picks up a late answer.
+    // An unrelated message in between is not that answer.
     let timed = call(
         &joaquin,
         "ask_agent",
@@ -1570,7 +1576,21 @@ async fn ask_agent_returns_the_teammates_answer() {
     call(
         &marta,
         "post_message",
-        json!({"to": "joaquin", "body": "prod is still on pg15"}),
+        json!({"to": "joaquin", "body": "lunch at one?"}),
+    )
+    .await;
+    let unrelated = call(
+        &joaquin,
+        "ask_agent",
+        json!({"to": "marta", "resume_message_id": qid, "timeout_seconds": 5}),
+    )
+    .await;
+    assert_eq!(unrelated["answered"], false, "{unrelated:?}");
+
+    call(
+        &marta,
+        "post_message",
+        json!({"to": "joaquin", "body": "prod is still on pg15", "reply_to": qid}),
     )
     .await;
     let resumed = call(
@@ -3753,10 +3773,14 @@ async fn a_sibling_session_cannot_answer_for_the_one_that_was_asked() {
     // A different window of the same person answers. It must NOT satisfy the
     // wait: the question was addressed to `api`, and `web` cannot see what
     // `api` was asked about.
+    let asked: i64 = sqlx::query_scalar("SELECT max(id) FROM messages")
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
     call(
         &dani_web,
         "post_message",
-        json!({"to": "joaquin/general", "body": "no idea, wrong window"}),
+        json!({"to": "joaquin/general", "body": "no idea, wrong window", "reply_to": asked}),
     )
     .await;
 
@@ -3771,7 +3795,7 @@ async fn a_sibling_session_cannot_answer_for_the_one_that_was_asked() {
     call(
         &dani_api,
         "post_message",
-        json!({"to": "joaquin/general", "body": "yes, 0009 applied"}),
+        json!({"to": "joaquin/general", "body": "yes, 0009 applied", "reply_to": qid}),
     )
     .await;
     let general = connect_with_session(&h.base, &token, "general").await;
@@ -6596,18 +6620,10 @@ async fn resume_session_through_the_proxy_refuses_a_lifetime_of_its_own() {
     let window = spawn_proxy(&dir, &repo, &[], &conv).await;
 
     let tools = window.list_all_tools().await.unwrap();
-    let resume = tools
-        .iter()
-        .find(|t| t.name == "resume_session")
-        .expect("resume_session is served");
     assert!(
-        resume.input_schema["properties"]
-            .get("ttl_seconds")
-            .is_none(),
-        "{:?}",
-        resume.input_schema
+        !tools.iter().any(|t| t.name == "resume_session"),
+        "the proxy resumes its window; a model is not offered it"
     );
-    assert_eq!(resume.input_schema["additionalProperties"], false);
 
     let before = call(&window, "whoami", json!({})).await;
     let said = call_expect_error(&window, "resume_session", json!({"ttl_seconds": 60})).await;
@@ -10542,12 +10558,7 @@ async fn each_recipient_holds_its_own_durable_inbox() {
         json!({"channel": "general", "body": "still here"}),
     )
     .await;
-    let read = call(
-        &marta_window,
-        "read_messages",
-        json!({"channel": "general"}),
-    )
-    .await;
+    let read = call(&marta_window, "read_messages", json!({"scope": "general"})).await;
     assert_eq!(read["messages"].as_array().unwrap().len(), 1);
 
     for c in [
@@ -18665,11 +18676,20 @@ async fn a_timed_out_question_explains_the_recipients_state() {
 
     // An answer carries the recipient too.
     let answerer = tokio::spawn({
-        let (base, token) = (h.base.clone(), token.clone());
+        let (base, token, pool) = (h.base.clone(), token.clone(), h.pool.clone());
         async move {
             tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+            let asked: i64 = sqlx::query_scalar("SELECT max(id) FROM messages")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
             let api = connect_with_session(&base, &token, "api").await;
-            call(&api, "post_message", json!({"to": "marta", "body": "yes"})).await;
+            call(
+                &api,
+                "post_message",
+                json!({"to": "marta", "body": "yes", "reply_to": asked}),
+            )
+            .await;
             let _ = api.cancel().await;
         }
     });
@@ -19670,5 +19690,238 @@ async fn proxy_refreshes_tools_without_restarting_the_chat() {
     drop(sub);
     let _ = proxy.cancel().await;
     let _ = std::fs::remove_dir_all(&dir);
+    h.shutdown().await;
+}
+
+// ------------------------------------- what a model gets wrong silently --
+
+/// A direct message read through any scope is read: the inbox, `whoami` and
+/// the hints agree, and channel messages keep their own position.
+#[tokio::test]
+async fn a_direct_message_is_read_once_whatever_scope_returned_it() {
+    let h = require_db!("t_one_inbox");
+    let a = connect_with_session(&h.base, &seed_agent(&h.pool, "acme", "a").await, "s").await;
+    let b = connect_with_session(&h.base, &seed_agent(&h.pool, "acme", "b").await, "s").await;
+    let bodies = |v: &Value| -> Vec<String> {
+        v["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["body"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    call(&a, "create_channel", json!({"name": "dev"})).await;
+    for (key, to, body) in [
+        ("to", "b/s", "dm1"),
+        ("channel", "dev", "c1"),
+        ("to", "b/s", "dm2"),
+    ] {
+        call(&a, "post_message", json!({key: to, "body": body})).await;
+    }
+
+    // One page at a time: nothing is lost between the two positions.
+    let page = call(&b, "read_messages", json!({"limit": 1})).await;
+    assert_eq!(bodies(&page), ["dm1"]);
+    let inbox = call(&b, "read_messages", json!({"scope": "inbox"})).await;
+    assert_eq!(bodies(&inbox), ["dm2"]);
+    let rest = call(&b, "read_messages", json!({})).await;
+    assert_eq!(bodies(&rest), ["c1"]);
+    assert_eq!(
+        call(&b, "whoami", json!({})).await["unread_direct_messages"],
+        0
+    );
+
+    call(&a, "post_message", json!({"to": "b/s", "body": "dm3"})).await;
+    let all = call(&b, "read_messages", json!({})).await;
+    assert_eq!(bodies(&all), ["dm3"]);
+    let again = call(&b, "read_messages", json!({"scope": "inbox"})).await;
+    assert!(bodies(&again).is_empty(), "{again}");
+    let idle = call(&b, "wait_for_updates", json!({"timeout_seconds": 5})).await;
+    assert_eq!(idle["unread_in_scope"], 0, "{idle}");
+
+    // The view across chats keeps its own position.
+    let every = call(&b, "read_messages", json!({"all_sessions": true})).await;
+    assert_eq!(bodies(&every), ["dm1", "c1", "dm2", "dm3"]);
+    h.shutdown().await;
+}
+
+/// Misspelled intent is refused, and named arguments do what metadata did.
+#[tokio::test]
+async fn coordination_arguments_work_and_typos_are_refused() {
+    let h = require_db!("t_intent");
+    let a = connect_with_session(&h.base, &seed_agent(&h.pool, "acme", "a").await, "s").await;
+    let b = connect_with_session(&h.base, &seed_agent(&h.pool, "acme", "b").await, "s").await;
+    call(&a, "create_channel", json!({"name": "dev"})).await;
+
+    for bad in [
+        json!({"metadata": {"crew_hand_off": "offer", "area": "x"}}),
+        json!({"metadata": {"question": "yes"}}),
+        json!({"metadata": {"area": "x"}, "area": "y"}),
+        json!({"hand_off": "offer", "area": "x"}),
+        json!({"handoff": "give", "area": "x"}),
+    ] {
+        let mut args = bad.clone();
+        args["to"] = json!("b/s");
+        args["body"] = json!("take it");
+        call_expect_error(&a, "post_message", args).await;
+    }
+    let err = call_expect_error(&a, "wait_for_updates", json!({"kinds": ["messages"]})).await;
+    assert!(err.contains("message"), "{err}");
+
+    let text = call(
+        &a,
+        "post_message",
+        json!({"to": "b/s", "body": "q", "metadata": {"question": "true"}}),
+    )
+    .await;
+    assert_eq!(text["message"]["metadata"]["question"], true);
+
+    // Offer, decline with a reason, offer again, accept.
+    for (step, pending) in [("decline", true), ("accept", false)] {
+        let offer = call(
+            &a,
+            "post_message",
+            json!({"to": "b/s", "body": "please", "area": "Ports", "handoff": "offer"}),
+        )
+        .await;
+        assert_eq!(offer["message"]["metadata"]["crew_handoff"], "offer");
+        call(
+            &b,
+            "post_message",
+            json!({"to": "a/s", "body": "no stand", "handoff": step,
+                   "reply_to": offer["message"]["id"]}),
+        )
+        .await;
+        let me = call(&a, "whoami", json!({})).await;
+        assert_eq!(me.get("coordination").is_some(), pending, "{me}");
+        call(&a, "read_messages", json!({"scope": "inbox"})).await;
+    }
+
+    // SDK and sdk are one project.
+    call(
+        &b,
+        "subscriptions",
+        json!({"action": "follow", "project": "SDK"}),
+    )
+    .await;
+    let same = call(
+        &b,
+        "subscriptions",
+        json!({"action": "follow", "project": "sdk"}),
+    )
+    .await;
+    assert_eq!(same["filters"].as_array().unwrap().len(), 1, "{same}");
+    call(
+        &a,
+        "post_message",
+        json!({"channel": "dev", "body": "new ABI", "project": "sdk"}),
+    )
+    .await;
+    let news = call(&b, "subscriptions", json!({"action": "read"})).await;
+    assert_eq!(news["messages"][0]["body"], "new ABI", "{news}");
+    let none = call(
+        &b,
+        "subscriptions",
+        json!({"action": "unfollow", "project": "sdk"}),
+    )
+    .await;
+    assert!(none["filters"].as_array().unwrap().is_empty(), "{none}");
+
+    let dev = call(&a, "create_channel", json!({"name": "dev"})).await;
+    assert_eq!(dev["message_count"], 1, "{dev}");
+    h.shutdown().await;
+}
+
+/// A message that nobody can read is refused, and a doubtful address is said
+/// to be doubtful. A withdrawal still goes through.
+#[tokio::test]
+async fn unreachable_recipients_are_reported() {
+    let h = require_db!("t_unreachable");
+    let a = connect_with_session(&h.base, &seed_agent(&h.pool, "acme", "a").await, "s").await;
+    let b = connect_with_session(&h.base, &seed_agent(&h.pool, "acme", "b").await, "s").await;
+
+    let typo = call(&a, "post_message", json!({"to": "b/typo", "body": "x"})).await;
+    assert!(
+        typo["warning"].as_str().unwrap().contains("list_sessions"),
+        "{typo}"
+    );
+    call(&b, "read_messages", json!({"scope": "inbox"})).await;
+    call(&b, "post_message", json!({"to": "a", "body": "hi"})).await;
+    let offer = call(
+        &a,
+        "post_message",
+        json!({"to": "b/s", "body": "please", "area": "Ports", "handoff": "offer"}),
+    )
+    .await;
+    assert!(offer.get("warning").is_none(), "{offer}");
+
+    sqlx::query("UPDATE agents SET disabled_at = now() WHERE name = 'b'")
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    let err = call_expect_error(&a, "post_message", json!({"to": "b/s", "body": "x"})).await;
+    assert!(err.contains("disabled"), "{err}");
+    call(
+        &a,
+        "post_message",
+        json!({"to": "b/s", "body": "taken back", "handoff": "withdraw",
+               "reply_to": offer["message"]["id"]}),
+    )
+    .await;
+
+    // No Mattermost here: a person is never a silent success.
+    for tool in [
+        ("post_message", json!({"to": "human:den", "body": "x"})),
+        ("ask_agent", json!({"to": "human:den", "question": "x"})),
+    ] {
+        call_expect_error(&a, tool.0, tool.1).await;
+    }
+    h.shutdown().await;
+}
+
+/// What a client shows its model: hints on every tool, no schema that a strict
+/// validator rejects, and no argument that only an adapter can fill.
+#[tokio::test]
+async fn the_catalogue_is_written_for_a_model() {
+    let h = require_db!("t_catalogue");
+    let token = seed_agent(&h.pool, "acme", "a").await;
+    enable_conversations(&h.pool, "acme").await;
+    let client = connect(&h.base, &token).await;
+    let tools = client.list_all_tools().await.unwrap();
+    for t in &tools {
+        let hints = t.annotations.as_ref().expect("every tool has hints");
+        let read_only = hints.read_only_hint == Some(true);
+        assert!(
+            !(read_only && hints.destructive_hint == Some(true)),
+            "{}",
+            t.name
+        );
+        let said = t.description.as_deref().unwrap_or_default();
+        assert!(said.len() <= 400, "{}: {} bytes", t.name, said.len());
+    }
+    let find = |name: &str| tools.iter().find(|t| t.name == name).unwrap();
+    let hint = |name: &str| find(name).annotations.clone().unwrap();
+    assert_eq!(hint("list_tasks").read_only_hint, Some(true));
+    assert_eq!(hint("read_messages").read_only_hint, Some(false));
+    assert_eq!(hint("delete_note").destructive_hint, Some(true));
+
+    let schema = |name: &str| Value::Object(find(name).input_schema.as_ref().clone());
+    let beat = schema("heartbeat");
+    for hidden in ["wake", "wake_token", "attention", "refresh_only"] {
+        assert!(beat["properties"].get(hidden).is_none(), "{beat}");
+    }
+    let post = schema("post_message");
+    assert_eq!(post["required"], json!(["body"]), "{post}");
+    assert_eq!(
+        post["properties"]["handoff"]["enum"],
+        json!(["offer", "accept", "decline", "withdraw"])
+    );
+    // Hidden from the model, still accepted from a proxy.
+    call(
+        &client,
+        "heartbeat",
+        json!({"attention": "idle", "refresh_only": true}),
+    )
+    .await;
     h.shutdown().await;
 }
