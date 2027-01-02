@@ -368,9 +368,6 @@ impl Drop for InFlight {
     }
 }
 
-/// Tools whose call blocks on the bus waiting for teammates: while one is
-/// in flight the model's turn is waiting, not working.
-const WAITING_TOOLS: &[&str] = &["wait_for_updates", "ask_agent"];
 /// A tool call is reported at most this often while the reported state is
 /// unchanged. Short, because the bus may hold a newer observation this
 /// proxy cannot see (a Stop hook's `idle`): a call more than this long after
@@ -495,7 +492,7 @@ struct ToolTurn {
 
 impl ToolTurn {
     fn enter(proxy: &Proxy, tool: &str) -> Self {
-        let waits = WAITING_TOOLS.contains(&tool);
+        let waits = tool == "wait_for_updates";
         if let Ok(mut a) = proxy.attention.lock() {
             a.calls += 1;
             a.waits += usize::from(waits);
@@ -625,7 +622,7 @@ pub struct Status {
     /// What this proxy last reported about the model's turn: `attending`
     /// (it saw a tool call), `waiting` (a bus wait is in flight), or absent
     /// when it has seen no call yet. The proxy cannot see a turn end; the
-    /// host's hooks report `idle` where they exist, and list_sessions shows
+    /// host's hooks report `idle` where they exist, and find_recipient shows
     /// the combined observation.
     pub attention: Option<String>,
     /// Seconds since that report.
@@ -2515,13 +2512,6 @@ impl Proxy {
         })
     }
 
-    /// The channel this window posts to when a message names none: its own
-    /// `channel`, else the channel named after its project.
-    async fn default_channel(&self) -> Option<String> {
-        let st = self.state.read().await;
-        st.channel.clone().or_else(|| st.project.clone())
-    }
-
     fn instructions(&self, st: &State) -> String {
         let mut lines = Vec::new();
         match &st.connected {
@@ -2534,7 +2524,7 @@ impl Proxy {
                 lines.push(format!(
                     "- project: {}, role: {}, default channel: {}. Change them with \
                      {CONFIGURE_TOOL}; see them with {STATUS_TOOL}. Find teammates' windows \
-                     with list_sessions.",
+                     with find_recipient.",
                     st.project.as_deref().unwrap_or("(none — set it)"),
                     st.role.as_deref().unwrap_or("(none — set it)"),
                     st.channel
@@ -2543,7 +2533,7 @@ impl Proxy {
                         .unwrap_or("(none)"),
                 ));
                 lines.push(
-                    "- Check attention.wake in list_sessions. Call read_messages or wait_for_updates \
+                    "- Check attention.wake in find_recipient. Call read_messages or wait_for_updates \
                      to receive what teammates sent."
                         .to_owned(),
                 );
@@ -3246,17 +3236,6 @@ impl ServerHandler for Proxy {
                     Some(Err(said)) => Ok(tool_error(said).into()),
                     None => Ok(self.forward(request, context.ct).await?.into()),
                 }
-            }
-            "post_message" => {
-                let mut request = request;
-                if let Some(channel) = self.default_channel().await {
-                    let args = request.arguments.get_or_insert_with(Default::default);
-                    let addressed = args.contains_key("channel") || args.contains_key("to");
-                    if !addressed {
-                        args.insert("channel".into(), Value::String(channel));
-                    }
-                }
-                Ok(self.forward(request, context.ct).await?.into())
             }
             _ => Ok(self.forward(request, context.ct).await?.into()),
         }

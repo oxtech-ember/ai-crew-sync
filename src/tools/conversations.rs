@@ -65,7 +65,7 @@ pub struct CreateConversationArgs {
     /// terms.
     #[serde(default)]
     pub private: bool,
-    /// Windows to invite, as `agent` or `agent/session` (list_sessions gives
+    /// Windows to invite, as `agent` or `agent/session` (find_recipient gives
     /// you the exact address). They are invited, not enrolled: each accepts
     /// with join_conversation.
     #[serde(default)]

@@ -4,7 +4,7 @@ Offer my task to a teammate so the work continues without a meeting.
 Input: {{input}}
 
 Steps:
-1. The first word is the task key, the second the teammate (`agent` or `agent/session`); the rest, if any, is what is left to do. Check the teammate exists with `list_agents` (and the session with `list_sessions` when given); if not, ask me instead of guessing.
+1. The first word is the task key, the second the teammate (`agent` or `agent/session`); the rest, if any, is what is left to do. Check the teammate exists with `find_recipient` (and the session with `find_recipient` when given); if not, ask me instead of guessing.
 2. Call `get_task` and confirm I hold it. If I do not, say who does and stop.
 3. Write the state down: call `set_note` with `scope` = `handoff`, `key` = the task key exactly as it is, and a value with three parts: what is done, what is left (from the input, or ask me), and where things are (branch, PR, files). Show me the value first if anything in it is a guess. If the write fails, stop here and tell me.
 4. Offer it: `post_message` with `to` = the teammate, `handoff: "offer"`, `area` = the task key (shorten it to 120 characters if needed), and a body that names the task and the note (`get_note`, scope `handoff`, key `<task key>`).

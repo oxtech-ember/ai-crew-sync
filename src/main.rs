@@ -756,8 +756,7 @@ async fn main() -> anyhow::Result<()> {
     let _ = dotenvy::dotenv();
     let cli = Cli::parse();
 
-    // The stdio proxy owns stdout for MCP framing; its logs go to stderr.
-    // Everything else keeps logging to stdout as before.
+    // Keep MCP frames and CLI JSON free of log lines.
     let stdio = match &cli.command {
         Command::Mcp(_) | Command::Context(ContextCmd::CodexWake { .. }) => true,
         #[cfg(unix)]
@@ -777,7 +776,7 @@ async fn main() -> anyhow::Result<()> {
     };
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| default_filter.into());
-    if stdio {
+    if stdio || matches!(&cli.command, Command::Client(args) if args.json) {
         tracing_subscriber::fmt()
             .with_env_filter(filter)
             .with_writer(std::io::stderr)

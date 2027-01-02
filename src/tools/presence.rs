@@ -7,7 +7,7 @@ use serde::Deserialize;
 
 use super::{Bus, auth_of};
 use crate::{
-    model::{AgentInfo, AgentList, SessionList},
+    model::{AgentInfo, SessionList},
     store::presence,
 };
 
@@ -24,7 +24,7 @@ pub struct HeartbeatArgs {
     #[serde(default)]
     pub branch: Option<String>,
     /// Short description of what you are doing right now, e.g. "rewriting the
-    /// token refresh flow". This is what teammates see in list_agents.
+    /// token refresh flow". This is what teammates see in find_recipient.
     #[serde(default)]
     pub activity: Option<String>,
     /// Lowercase project name, such as market-data. Used for chat lookup and channel
@@ -88,7 +88,10 @@ pub struct HeartbeatArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
-pub struct ListSessionsArgs {
+#[serde(deny_unknown_fields)]
+pub struct FindRecipientArgs {
+    /// Filter by agent handle. Omit to see the whole team.
+    pub agent: Option<String>,
     /// Only sessions that published this project label.
     #[serde(default)]
     pub project: Option<String>,
@@ -102,13 +105,6 @@ pub struct ListSessionsArgs {
     /// or `role` rather than raising it.
     #[serde(default)]
     pub limit: Option<i64>,
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
-pub struct ListAgentsArgs {
-    /// Only return agents whose presence has not expired.
-    #[serde(default)]
-    pub online_only: bool,
 }
 
 #[tool_router(router = presence_router, vis = "pub")]
@@ -144,36 +140,22 @@ impl Bus {
     }
 
     #[tool(
-        description = "List team agents and their recent activity. Use list_sessions to find a \
-                       specific chat."
-    )]
-    async fn list_agents(
-        &self,
-        ctx: RequestContext<rmcp::RoleServer>,
-        Parameters(args): Parameters<ListAgentsArgs>,
-    ) -> Result<Json<AgentList>, ErrorData> {
-        let auth = auth_of(&ctx)?;
-        Ok(Json(
-            presence::list_agents(&self.db, &auth, args.online_only).await?,
-        ))
-    }
-
-    #[tool(
-        description = "Find chats by project or role. For one chat, copy an address with \
+        description = "Find agents and chats by agent handle, project or role. Includes offline agents. For one chat, copy an address with \
                        exact=true. A bare agent name reaches all its chats. Online chats can be \
                        idle."
     )]
-    async fn list_sessions(
+    async fn find_recipient(
         &self,
         ctx: RequestContext<rmcp::RoleServer>,
-        Parameters(args): Parameters<ListSessionsArgs>,
+        Parameters(args): Parameters<FindRecipientArgs>,
     ) -> Result<Json<SessionList>, ErrorData> {
         let auth = auth_of(&ctx)?;
         Ok(Json(
-            presence::list_sessions(
+            presence::find_recipient(
                 &self.db,
                 &auth,
                 presence::SessionFilter {
+                    agent: args.agent,
                     project: args.project,
                     role: args.role,
                     online_only: args.online_only,

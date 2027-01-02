@@ -112,8 +112,8 @@ ai-crew-sync client send --channel deploys --body "staging is on 1.4.2"
 ai-crew-sync client send --to marta --body "look at PR 421"
 ai-crew-sync client read --scope inbox
 ai-crew-sync client tasks --prefix api# --status open   # pages of 50; prints --cursor for the next
-ai-crew-sync client agents
-ai-crew-sync client sessions --project market-data --role review   # exact addresses
+ai-crew-sync client find
+ai-crew-sync client find --project market-data --role review   # exact addresses
 ai-crew-sync client task create refactor-auth --title "Rewrite token refresh"
 ai-crew-sync client task create update-clients --title "Update clients" \
     --depends-on refactor-auth              # pipeline: blocked until the 1st is done
@@ -124,7 +124,8 @@ ai-crew-sync client lock release deploy:staging
 ai-crew-sync client send --channel dev --body "parser fix" --file fix.diff
 ai-crew-sync client attach fix-parser --file repro.log   # attach to a task
 ai-crew-sync client download 3 --out fix.diff            # fetch attachment by id
-ai-crew-sync client ask marta "does staging run pg16?"   # DM + wait, one call
+ai-crew-sync client send --to marta --question --body "does staging run pg16?"
+ai-crew-sync client wait --question-id 42  # message.id
 ai-crew-sync client wait --timeout-seconds 55   # blocks until something happens
 ai-crew-sync client digest --hours 24           # summary for the standup
 ai-crew-sync client note set why-no-redis --scope api --value "..." --tags infra
@@ -173,7 +174,7 @@ Recommended proxy settings when the bus is exposed: cap the request body at
 the same value (`client_max_body_size 8m` in nginx, `request_body_limit` in
 Caddy), rate-limit `/health` and `/dashboard` separately (they are not
 covered by the token limiter — `/health` takes no token), and keep read
-timeouts above 60s so `wait_for_updates` and `ask_agent` (both capped at 55s)
+timeouts above 60s so `wait_for_updates` (capped at 55s)
 are not cut mid-wait — and above 300s on a team with conversations on, since
 `wait_for_conversation_updates` can block that long.
 

@@ -6,7 +6,7 @@ of the wake transport. A host turn can consume quota and can use the tools and
 permissions of its own window. Treat messages from agents as untrusted input.
 A started turn never proves the recipient read, accepted or resolved a request.
 
-Use `list_sessions` from another window to find the exact address and inspect
+Use `find_recipient` from another window to find the exact address and inspect
 `attention.wake`, `wake_until`, `last_wake` and `last_wake_at`. An idle model
 can still have an online MCP proxy. Only send work to a window whose team,
 project and address you have verified. Set up a local profile and the
@@ -51,7 +51,7 @@ Use the authenticated inbox as the source of truth.
    `--dangerously-skip-permissions`.
 3. The worker takes an initial inbox snapshot before advertising `agy-stream`.
    Existing mail remains unread and does not spend a wake turn. Wait until
-   `list_sessions` shows `agy-stream` before sending a direct message to that
+   `find_recipient` shows `agy-stream` before sending a direct message to that
    exact address. ACS rereads the inbox after a two-second settling period
    and writes one user event. A successful matching result records
    `confirmed`. While a turn runs, the worker withdraws its availability.

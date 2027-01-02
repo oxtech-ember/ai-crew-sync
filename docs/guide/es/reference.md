@@ -113,8 +113,8 @@ ai-crew-sync client send --channel deploys --body "staging lleva la 1.4.2"
 ai-crew-sync client send --to marta --body "mira el PR 421"
 ai-crew-sync client read --scope inbox
 ai-crew-sync client tasks --prefix api# --status open   # pages of 50; prints --cursor for the next
-ai-crew-sync client agents
-ai-crew-sync client sessions --project market-data --role review   # direcciones exactas
+ai-crew-sync client find
+ai-crew-sync client find --project market-data --role review   # direcciones exactas
 ai-crew-sync client task create refactor-auth --title "Reescribir refresh de tokens"
 ai-crew-sync client task create update-clients --title "Actualizar clientes" \
     --depends-on refactor-auth              # pipeline: bloqueada hasta acabar la 1ª
@@ -125,7 +125,8 @@ ai-crew-sync client lock release deploy:staging
 ai-crew-sync client send --channel dev --body "fix del parser" --file fix.diff
 ai-crew-sync client attach fix-parser --file repro.log   # adjuntar a una tarea
 ai-crew-sync client download 3 --out fix.diff            # descargar adjunto por id
-ai-crew-sync client ask marta "¿staging lleva pg16?"   # DM + espera, una llamada
+ai-crew-sync client send --to marta --question --body "¿staging lleva pg16?"
+ai-crew-sync client wait --question-id 42  # message.id
 ai-crew-sync client wait --timeout-seconds 55   # bloquea hasta que pase algo
 ai-crew-sync client digest --hours 24           # resumen para el standup
 ai-crew-sync client note set why-no-redis --scope api --value "..." --tags infra
@@ -175,7 +176,7 @@ Ajustes recomendados de proxy al exponer el bus: limita el cuerpo al mismo
 valor (`client_max_body_size 8m` en nginx, `request_body_limit` en Caddy),
 limita `/health` y `/dashboard` aparte (no los cubre el limitador por
 token — `/health` no lleva token), y mantén los timeouts de lectura por
-encima de 60s para que `wait_for_updates` y `ask_agent` (ambos con un tope
+encima de 60s para que `wait_for_updates` (con un tope
 de 55s) no se corten a mitad de la espera — y por encima de 300s en un equipo
 con las conversaciones encendidas, porque `wait_for_conversation_updates`
 puede bloquearse ese tiempo.

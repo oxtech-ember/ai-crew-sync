@@ -319,11 +319,11 @@ async fn session_start_context(binding: &Binding, digest_hours: i64) -> anyhow::
     }
     match (who["project"].as_str(), who["role"].as_str()) {
         (Some(p), Some(r)) => lines.push(format!(
-            "- Labelled project '{p}', role '{r}'. Teammates find it with list_sessions."
+            "- Labelled project '{p}', role '{r}'. Teammates find it with find_recipient."
         )),
         _ => lines.push(
             "- This window has no project/role label yet; set one with configure_session so \
-             teammates can find it with list_sessions."
+             teammates can find it with find_recipient."
                 .to_owned(),
         ),
     }
@@ -359,7 +359,7 @@ async fn session_start_context(binding: &Binding, digest_hours: i64) -> anyhow::
         ));
     }
     lines.push(
-        "- Check attention.wake in list_sessions. Call read_messages or wait_for_updates to \
+        "- Check attention.wake in find_recipient. Call read_messages or wait_for_updates to \
          receive what teammates sent. Claim shared work with claim_task before starting it."
             .to_owned(),
     );

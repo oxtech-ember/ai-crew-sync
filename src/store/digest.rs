@@ -195,7 +195,7 @@ pub async fn team_digest(
                 SELECT pp.activity, pp.updated_at, pp.expires_at
                 FROM agent_presence pp
                 WHERE pp.agent_id = a.id
-                -- Same preference as list_agents: live first, then a named
+                -- Prefer a useful activity summary: live first, then a named
                 -- session over the shared one. The digest is read by every
                 -- session at start-up, so projecting the wrong row here shows
                 -- the whole team a stale line as somebody's current work.

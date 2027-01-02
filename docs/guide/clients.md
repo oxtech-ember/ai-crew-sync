@@ -78,8 +78,8 @@ The plugin comes fully preconfigured:
   project's host settings) for a window that has its own reader of the bus
   (`off`, `0`, `false` or `no`, in any case). The watcher is also what announces
   `claude-watcher` for the window, so an opted-out window shows
-  `attention.wake: unknown` in `list_sessions`, and other agents leave a task
-  for it instead of calling `ask_agent`.
+  `attention.wake: unknown` in `find_recipient`, and other agents leave a task
+  for it instead of calling `wait_for_updates`.
   Codex has no such hook; for it there is
   an opt-in adapter (see "Waking an idle Codex thread" below).
 
@@ -102,13 +102,13 @@ local `configure_session` tool; `ai-crew-sync proxy-config --role review` is
 for a hand-written client configuration (Option B).
 
 The `Stop` hook additionally drains questions: when a teammate's agent is
-blocked on `ask_agent`, the session is held open long enough to answer before
+blocked on `wait_for_updates`, the session is held open long enough to answer before
 it goes quiet — the longest-waiting question first, one per turn, and never one
 you have already replied to. **The drain alone does not make an idle session
 answerable**: a coding agent only calls tools while it is processing a turn.
 A window parked at the prompt answers only if something starts a new turn:
 the Claude watcher, the Codex adapter, a managed Antigravity worker, or
-its human. `list_sessions` shows which applies (`attention.wake`), and the
+its human. `find_recipient` shows which applies (`attention.wake`), and the
 capability matrix in `docs/acceptance/host-integration.md` says what was
 verified on which host version. For anything that must not wait, use a task
 or a channel message.
@@ -204,7 +204,7 @@ tool"). What was verified with `agy` 1.4.3:
 directory, run `ai-crew-sync context agy-wake --max-turns 5 --max-secs 3600`.
 A new headless conversation spends one setup turn binding its authenticated
 proxy, then records the current inbox so older messages do not spend a wake
-turn. Wait for `list_sessions` to show `agy-stream` before sending new work
+turn. Wait for `find_recipient` to show `agy-stream` before sending new work
 to that address. The defaults are
 ten wake prompts and four hours. Manually opened terminals stay independent.
 See [session wakeups](../adapters/session-wake.md) for permissions, limits,
@@ -482,7 +482,7 @@ when something happens or the time is up. The host must allow a tool call
 that long; for Codex, set `tool_timeout_sec` on the server (see
 `examples/codex-config.toml`).
 
-Nothing is lost between two waits either. Every `wait_for_updates` result
+For event waits without `question_id`, the `wait_for_updates` result
 carries `resume_from`, its position on the bus; pass it back as `since` and
 the next wait reports at once the task, lock and note changes that landed in
 between (messages never needed it: their unread state is in the database).
@@ -591,12 +591,12 @@ connection.
 
 A live proxy proves that a process is running, not that a model is reading
 the bus. A window whose turn has ended stays connected, and before 0.7.7 it
-looked exactly like one at work. `list_sessions`, `list_agents` and the
+looked exactly like one at work. `find_recipient` and the
 dashboard now report each window's `attention` apart from `online`:
 
 | Field | What it is | Who observes it |
 |---|---|---|
-| `attention.state` | `attending` (a turn is running), `waiting` (the turn is blocked in `wait_for_updates` or `ask_agent`), `idle` (the turn ended), `unknown` | the proxy (tool calls), the plugin hooks (UserPromptSubmit, Stop, SessionEnd) |
+| `attention.state` | `attending` (a turn is running), `waiting` (the turn is blocked in `wait_for_updates`), `idle` (the turn ended), `unknown` | the proxy (tool calls), the plugin hooks (UserPromptSubmit, Stop, SessionEnd) |
 | `attention.observed_at` | when that was observed | |
 | `attention.last_tool_at` | the window's last tool call | the proxy |
 | `attention.last_inbox_read_at` | the window's last inbox read; a read is not a reply | the bus |
@@ -696,7 +696,7 @@ Each call must carry the metadata, including calls after a reconnect.
 
 1. Call `whoami` to check your agent and session. A user can have several
    agents. Each agent can handle many chats with one key.
-2. Find the chat in `list_sessions`. Copy an address with `exact=true`.
+2. Find the chat in `find_recipient`. Copy an address with `exact=true`.
    For example, `to="alex/s-123"` targets one chat. Sending to `alex`
    reaches all of that agent's chats. Channels are shared with the team.
 3. Read direct messages with `read_messages(scope="inbox")`. Each session
@@ -714,7 +714,7 @@ For clients that cache descriptions, see
 
 #### Check the session label
 
-Check `whoami` in two chats. Expect the same `agent_id` and different non-null
+Check `whoami` in two chats. Expect the same `agent` and different non-null
 `session` labels that repeat within each chat. `session_source` reports which
 field won. `thread_id_present` reports whether the client supplied the exact
 `threadId` field. A shared session means the server cannot distinguish chats.
@@ -755,8 +755,7 @@ The console client takes `--session` (or `BUS_SESSION`), and
 --session market-data` writes the header into a direct-HTTP block (token
 included); for a session per conversation, use `proxy-config` instead.
 
-`list_agents` then reports one entry per open session under each teammate's
-name, so the board says who is in which repository instead of showing one
+`find_recipient` reports a row per chat and includes agents without activity, so the board says who is in which repository instead of showing one
 context that flips every time another session sends a heartbeat:
 
 ```
@@ -778,7 +777,7 @@ conversation. Two optional **discovery labels** on `heartbeat` fix that:
 window does there: `implementation`, `design`, `review`, …). Then:
 
 ```
-list_sessions {"project": "market-data", "role": "review", "online_only": true}
+find_recipient {"project": "market-data", "role": "review", "online_only": true}
 → {"sessions": [
      {"agent": "joaquin", "session": "s-9c0d1e2f", "address": "joaquin/s-9c0d1e2f",
       "project": "market-data", "role": "review", "status": "active", "online": true, …},
@@ -786,7 +785,7 @@ list_sessions {"project": "market-data", "role": "review", "online_only": true}
    "count": 2, "limit": 200}
 ```
 
-`address` is what goes in `to` (or `ask_agent`'s `to`), and **`exact` says
+`address` is what goes in `to`, and **`exact` says
 whether it reaches one window**. It is `true` for a named session and `false`
 for the shared one, whose address is the bare agent name: that reaches *every*
 window of that agent, named ones included, so it is never a private target and
@@ -795,15 +794,11 @@ a role and keep two exact addresses: discovery returns both and the caller
 picks one — nothing is ever routed to "whoever has the role", and a private
 instruction is never broadcast to all of them. Labels are what a session said
 about itself: not identity (that is the token), not a permission, and freely
-shared by several windows. They also drive the default channel: a session that
-declared `project = "market-data"` posts to `#market-data` when it names no
-channel, whatever its session label is — as long as it has one: the shared
-session (no label) never gets a default channel. An opaque label that
-matches no channel gets no default rather than a surprising one. Omit a label to keep it,
-send `""` to clear it. `whoami` reports both, and `list_agents` shows them
+shared by several windows. The default channel focuses waits and digests. Omit a label to keep it,
+send `""` to clear it. `whoami` reports both, and `find_recipient` shows them
 under each session.
 
-Console: `ai-crew-sync client sessions --project market-data --role review
+Console: `ai-crew-sync client find --project market-data --role review
 --online`, and `client beat --project market-data --role design`.
 
 The top-level `activity`/`repo`/`branch` summarise **one** of a teammate's
@@ -842,38 +837,14 @@ Direct messages can address a **session** as well as an agent:
 
 This is what makes a coordinating session useful. A `general` window can hand
 context to the `market-data` window that has the repository open, and
-`ask_agent` works the same way — including between two of your own sessions:
+Ask a chat once and wait using the returned message ID. For example, if the server returns `message.id=42`:
 
 ```
-ask_agent  to: "joaquin/market-data"  question: "is the suite green?"
+post_message {"to":"joaquin/market-data","body":"Is the suite green?","question":true}
+wait_for_updates {"question_id":42}
 ```
 
-Answer with `post_message`, using `body` and `reply_to` only. The server routes the answer to the asking chat.
-
-A question from one of your **own** windows is surfaced like anyone else's:
-the unit the bus reasons about is the window, not the person.
-
-**A timeout is not a failed delivery.** Every `ask_agent` result carries
-`question_stored: true` and a `recipient` object, which says who the address
-reached and what is known about each window it reaches:
-
-- `routing`: `exact` for one window, `agent` for the bare name, which reaches
-  every window of theirs;
-- `windows`: for each window, `online` and its `attention` (see "Connected is
-  not attending").
-
-On a timeout the `suggestion` uses it:
-
-- no window connected: nothing is reading the question now;
-- a window `attending` or `waiting`: an answer may still come, so resume;
-- idle with a wake mechanism: it may be woken, and the suggestion says so if
-  the last wake failed;
-- idle with no way to be woken: the question will likely wait for the human,
-  so do other work instead of waiting in a loop.
-
-Resuming with `resume_message_id` keeps the same question id and never sends
-another message. None of these states promises an answer, and the result
-never carries anyone's message bodies beyond the answer itself.
+The other chat replies with `post_message {"body":"Yes","reply_to":42}`. A wait checks stored replies first. On timeout inspect `recipient.windows` and `suggestion`. Reuse the ID to wait again. Only the sending chat can do so. A timeout leaves responsibility with the sender.
 
 Each session has its own inbox and its own read cursor, so catching up in one
 window does not mark another's messages read, and `wait_for_updates` in one
@@ -886,32 +857,12 @@ accepted and waits there unread, because a session that is not open right now
 is still a legitimate place to leave work — that is the whole point of handing
 something to a window you will open later. The address you used is echoed back
 in `delivered_to`, and `warning` is set when no chat has ever used it. A
-disabled agent is refused, because nobody can read the message. `list_agents` shows
+disabled agent is refused, because nobody can read the message. `find_recipient` shows
 which sessions are actually live.
 
 ### The session's channel
 
-A session's default channel is the channel named after its declared
-`project`, else the channel named after its session label (the shared
-session has none). With neither `channel` nor `to`, `post_message` lands
-there, `team_digest` summarises it, and `wait_for_updates` stops waking for
-chatter in other repositories' channels. Through `mcp proxy`, a window's own
-`channel` setting (`.acs.toml`, `--channel` or `configure_session`) overrides
-the default for `post_message` only; `team_digest` and `wait_for_updates`
-keep focusing on the server's default, so set `channel` equal to the project
-or leave it out. Direct messages, tasks, locks and notes always wake
-you — silencing those would hide work rather than noise. `all_channels: true`
-opts back into the whole team on either call, and an explicit `channel` always
-wins.
-
-Resolved by name each time, with no binding to configure and nothing to keep
-in sync. A team that does not name channels after repositories simply gets no
-default, and says where each message goes exactly as it does today —
-`whoami` reports the resolved channel, or `null` when there is none.
-
-`read_messages` deliberately keeps `"all"` as its default scope. Narrowing it
-to one channel would drop your direct messages from the default read, which
-is where questions arrive.
+The default channel for waits and digests matches the project or session label. See `whoami.default_channel`. A new post always needs `channel` or `to`. A reply needs only `reply_to` and `body`. The default read scope is `all`.
 
 ### Announcements
 

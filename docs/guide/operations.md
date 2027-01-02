@@ -4,22 +4,9 @@
 
 ## Upgrading
 
-**From a build before migration 0030.** Clients with a cached tool list keep
-working. These behaviours change:
+**Breaking MCP change.** Update the CLI, proxy and plugin together with the server. Reconnect clients and refresh their tool lists. The default catalogue has ten tools. Enable `BUS_FULL_TOOLS=true` for tasks, notes, files, locks and group management.
 
-- `ask_agent`, `pending_questions` and the Stop hook agree that only a direct
-  message with `reply_to` answers a question.
-- A direct message read with `scope=all` is read in the inbox too.
-- Messages to disabled agents are refused. Replies to `human:` senders go to
-  Mattermost.
-- Unknown arguments of `post_message`, `read_messages`, `ask_agent`,
-  `wait_for_updates` and `send_conversation_message` are refused.
-- Filters of `subscriptions` ignore case.
-- Seven client tools are no longer listed. They still work when called by name.
-
-The bus, the CLI and the Claude Code plugin move independently. Nothing
-coordinates them for you, so upgrade the server first: it is the only piece
-that owns the schema.
+Use `find_recipient` for agents and chats. New messages require a destination. Ask once with `post_message(question=true)`, then use `wait_for_updates(question_id=message.id)`. Reply with `body` and `reply_to`. A direct message has one read position across inbox and all.
 
 **The server.** Migrations add to the schema rather than rewrite it, so a
 rolling restart is safe and the previous release can usually run against a

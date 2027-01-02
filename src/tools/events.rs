@@ -45,6 +45,8 @@ impl WaitKind {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct WaitArgs {
+    /// Wait only for the reply to your direct question. Use message.id from post_message.
+    pub question_id: Option<i64>,
     /// Seconds to wait, 5-55 (default 25). Up to 1800 through `ai-crew-sync mcp proxy`.
     #[serde(default)]
     pub timeout_seconds: Option<i64>,
@@ -337,7 +339,7 @@ fn push_overflow(events: &mut Vec<WaitEvent>, replay: &Replay) {
 #[tool_router(router = events_router, vis = "pub")]
 impl Bus {
     #[tool(
-        description = "Wait once for new events, then return. For direct messages use scope=inbox and kinds=[\"message\"], then call read_messages. Add subscriptions=true for followed posts. Do not call it in a loop: each call costs a turn."
+        description = "Wait once for new events or pass question_id to get a linked answer, even if it already arrived. Repeat with the same ID to wait longer without sending again. For direct messages use scope=inbox and kinds=[\"message\"], then call read_messages. Add subscriptions=true for followed posts. Do not call it in a loop: each call costs a turn."
     )]
     async fn wait_for_updates(
         &self,
@@ -349,6 +351,20 @@ impl Bus {
             .timeout_seconds
             .unwrap_or(DEFAULT_TIMEOUT_SECS)
             .clamp(5, MAX_TIMEOUT_SECS);
+        if let Some(id) = args.question_id {
+            if args.kinds.is_some()
+                || args.scope.is_some()
+                || args.subscriptions
+                || args.all_channels
+                || args.since.is_some()
+            {
+                return Err(crate::error::BusError::invalid(
+                    "Use question_id with timeout_seconds only",
+                )
+                .into());
+            }
+            return self.wait_for_answer(&auth, id, timeout).await;
+        }
         let kind_filter: Option<Vec<String>> = args
             .kinds
             .map(|ks| ks.into_iter().map(|k| k.name().to_owned()).collect());
@@ -436,7 +452,7 @@ impl Bus {
         }
         if !events.is_empty() {
             return self
-                .wait_result(&auth, &scope, focus, events, position)
+                .wait_result(&auth, &scope, focus, events, Some(position))
                 .await;
         }
 
@@ -538,7 +554,7 @@ impl Bus {
         }
         push_overflow(&mut events, &last);
 
-        self.wait_result(&auth, &scope, focus, events, position)
+        self.wait_result(&auth, &scope, focus, events, Some(position))
             .await
     }
 }
@@ -553,7 +569,7 @@ impl Bus {
         scope: &Scope,
         focus: Option<Uuid>,
         events: Vec<WaitEvent>,
-        position: String,
+        position: Option<String>,
     ) -> Result<Json<WaitResult>, ErrorData> {
         // Counts read back after the wait. A failure here must not throw
         // away what the wait observed: report zero and log it; the next wait
@@ -574,6 +590,9 @@ impl Bus {
         let read_with = scope.read_with();
         let woke = !events.is_empty();
         Ok(Json(WaitResult {
+            question_id: None,
+            answer: None,
+            recipient: None,
             woke,
             timed_out: !woke,
             suggestion: suggestion_for(&events, unread, unread_in_scope, &read_with),
@@ -585,5 +604,82 @@ impl Bus {
             read_with,
             pending_questions,
         }))
+    }
+}
+
+// The recipient object already contains the observed state of each chat.
+fn timeout_suggestion(id: i64, recipient: &crate::model::RecipientState) -> String {
+    let reachable = recipient.windows.iter().any(|w| {
+        w.online
+            && (matches!(w.attention.state.as_str(), "attending" | "waiting")
+                || (w.attention.wake != "unknown"
+                    && w.attention.last_wake.as_deref() != Some("failed")))
+    });
+    let next = if reachable {
+        "You can wait again with the same question_id."
+    } else {
+        "Continue your work and check your inbox later."
+    };
+    format!("Question {id} is stored. No reply yet. You still own the problem. {next}")
+}
+
+impl Bus {
+    async fn wait_for_answer(
+        &self,
+        auth: &AuthCtx,
+        id: i64,
+        timeout: i64,
+    ) -> Result<Json<WaitResult>, ErrorData> {
+        let (target, name, session) = messaging::question_target(&self.db, auth, id).await?;
+        let mut rx = self.hub.subscribe();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout as u64);
+        let lookup = || messaging::find_answer(&self.db, auth, target, session.as_deref(), id);
+        let answer = 'wait: loop {
+            if let Some(answer) = lookup().await? {
+                break Some(answer);
+            }
+            loop {
+                match tokio::time::timeout_at(deadline, rx.recv()).await {
+                    Ok(Ok(event))
+                        if event.sender_agent_id() != Some(target)
+                            || event.recipient_agent_id() != Some(auth.agent_id) =>
+                    {
+                        continue;
+                    }
+                    Ok(Ok(_)) | Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {
+                        break;
+                    }
+                    // A reply may have raced the timeout or the connection closing.
+                    _ => break 'wait lookup().await?,
+                }
+            }
+        };
+        let recipient = crate::store::presence::recipient_state(
+            &self.db,
+            auth,
+            target,
+            &name,
+            session.as_deref(),
+        )
+        .await?;
+        let mut events = Vec::new();
+        if answer.is_some() {
+            events.push(WaitEvent {
+                kind: "message".into(),
+                summary: format!("Reply to question {id}"),
+            });
+        }
+        let mut result = self
+            .wait_result(auth, &Scope::Inbox, None, events, None)
+            .await?;
+        result.0.suggestion = if answer.is_some() {
+            "Use read_messages with scope=inbox to mark the reply read.".into()
+        } else {
+            timeout_suggestion(id, &recipient)
+        };
+        result.0.question_id = Some(id);
+        result.0.answer = answer;
+        result.0.recipient = Some(recipient);
+        Ok(result)
     }
 }

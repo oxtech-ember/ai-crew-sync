@@ -102,10 +102,16 @@ pub(super) fn render(cmd: &ClientCmd, value: &Value) -> anyhow::Result<()> {
         ClientCmd::Read { .. } | ClientCmd::Search { .. } => render_messages(value),
         ClientCmd::Send { .. } => {
             let m = &value["message"];
+            if let Some(warning) = value["warning"].as_str() {
+                eprintln!("{warning}");
+            }
             println!("sent [{}] to {}", m["id"], value["delivered_to"]);
         }
-        ClientCmd::Ask { .. } => {
-            if value["answered"].as_bool() == Some(true) {
+        ClientCmd::Wait {
+            question_id: Some(_),
+            ..
+        } => {
+            if value["woke"].as_bool() == Some(true) {
                 let a = &value["answer"];
                 println!("{}: {}", field(a, "from"), field(a, "body"));
             } else {
@@ -172,7 +178,7 @@ pub(super) fn render(cmd: &ClientCmd, value: &Value) -> anyhow::Result<()> {
                 );
             }
         }
-        ClientCmd::Sessions { .. } => {
+        ClientCmd::Find { .. } => {
             let sessions = value["sessions"].as_array().cloned().unwrap_or_default();
             if sessions.is_empty() {
                 println!("(no sessions)");
@@ -197,37 +203,6 @@ pub(super) fn render(cmd: &ClientCmd, value: &Value) -> anyhow::Result<()> {
             if value["count"] == value["limit"] {
                 println!("(limit reached: narrow with --project or --role)");
             }
-        }
-        ClientCmd::Agents { .. } => {
-            for a in value["agents"].as_array().cloned().unwrap_or_default() {
-                let name = field(&a, "name");
-                // `sessions` is only present when there is more than one, so
-                // the common case prints exactly one line per teammate.
-                match a["sessions"].as_array() {
-                    Some(sessions) if !sessions.is_empty() => {
-                        println!("{name}");
-                        for s in sessions {
-                            println!(
-                                "  /{:<17} {:<8} {:<10}{} {}",
-                                s["session"].as_str().unwrap_or("(shared)"),
-                                field(s, "status"),
-                                field(&s["attention"], "state"),
-                                agent_place(s),
-                                field(s, "activity"),
-                            );
-                        }
-                    }
-                    _ => println!(
-                        "{:<20} {:<8} {:<10}{} {}",
-                        name,
-                        field(&a, "status"),
-                        field(&a["attention"], "state"),
-                        agent_place(&a),
-                        field(&a, "activity"),
-                    ),
-                }
-            }
-            println!("({} online)", value["online_count"]);
         }
         ClientCmd::Tasks { .. } => {
             let tasks = value["tasks"].as_array().cloned().unwrap_or_default();

@@ -81,8 +81,8 @@ El plugin trae todo preconfigurado:
   ajustes del proyecto del host) en una ventana que ya tiene su propio lector
   del bus (`off`, `0`, `false` o `no`, en minúsculas o mayúsculas). El vigilante
   es también lo que anuncia `claude-watcher` para la ventana, así que una
-  ventana excluida muestra `attention.wake: unknown` en `list_sessions` y los
-  demás agentes le dejan una tarea en lugar de llamar a `ask_agent`. Codex no tiene un hook así; para él hay
+  ventana excluida muestra `attention.wake: unknown` en `find_recipient` y los
+  demás agentes le dejan una tarea en lugar de llamar a `wait_for_updates`. Codex no tiene un hook así; para él hay
   un adaptador opcional (ver «Despertar un hilo de Codex inactivo» más abajo).
 
 Para esto ya no hace falta `BUS_SESSION`: el proxy deriva la sesión del id de
@@ -105,14 +105,14 @@ del proxy; `ai-crew-sync proxy-config --role review` es para una configuración
 de cliente escrita a mano (opción B).
 
 El hook `Stop` además drena preguntas: cuando el agente de un compañero está
-bloqueado en `ask_agent`, la sesión se mantiene abierta lo justo para
+bloqueado en `wait_for_updates`, la sesión se mantiene abierta lo justo para
 contestar antes de callarse — primero la pregunta que lleva más tiempo
 esperando, una por turno, y nunca una que ya hayas respondido. **El drenaje por
 sí solo no hace contestable una sesión parada**: un agente de código solo llama
 a herramientas mientras procesa un turno. Una ventana parada en el prompt
 contesta solo si algo empieza un turno nuevo: el vigilante en segundo plano de
 abajo (Claude Code), el adaptador de Codex, una sesión de Antigravity gestionada por ACS o su humano.
-`list_sessions` dice cuál es el caso (`attention.wake`), y la matriz de
+`find_recipient` dice cuál es el caso (`attention.wake`), y la matriz de
 capacidades de `docs/acceptance/host-integration.md` dice qué se verificó en
 qué versión de cada host. Para lo que no pueda esperar, usa una tarea o un
 mensaje de canal.
@@ -213,7 +213,7 @@ ACS abre una conversación en segundo plano, consume un turno inicial para
 vincular el proxy autenticado y registra el estado inicial del buzón. Los mensajes
 anteriores no consumen turnos de activación. Espera a que aparezca la sesión y
 envía el trabajo a la dirección que aparece con `agy-stream`
-en `list_sessions`. Por defecto admite diez avisos durante cuatro horas. Las
+en `find_recipient`. Por defecto admite diez avisos durante cuatro horas. Las
 terminales abiertas manualmente siguen siendo independientes. La [guía de
 activación](../../adapters/session-wake.md) explica los permisos, los límites,
 el socket experimental de Claude y la recuperación en Codex.
@@ -495,7 +495,7 @@ cuando pasa algo o se acaba el tiempo. El cliente tiene que permitir una
 llamada a herramienta tan larga; en Codex, con `tool_timeout_sec` en el
 servidor (ver `examples/codex-config.toml`).
 
-Tampoco se pierde nada entre dos esperas. Cada resultado de
+Cuando no se indica `question_id`, el resultado de
 `wait_for_updates` lleva `resume_from`, su posición en el bus; pásalo como
 `since` y la siguiente espera informa enseguida de los cambios de tareas,
 locks y notas que ocurrieron entre medias (los mensajes nunca lo necesitaron:
@@ -609,12 +609,12 @@ esperan con `wait_for_updates`, igual que con una conexión directa.
 
 Un proxy vivo prueba que hay un proceso en marcha, no que un modelo esté
 leyendo el bus. Una ventana cuyo turno ha terminado sigue conectada, y antes
-de 0.7.7 era idéntica a una que trabaja. `list_sessions`, `list_agents` y el
+de 0.7.7 era idéntica a una que trabaja. `find_recipient` y el
 panel informan ahora de la `attention` de cada ventana aparte de `online`:
 
 | Campo | Qué es | Quién lo observa |
 |---|---|---|
-| `attention.state` | `attending` (hay un turno en marcha), `waiting` (el turno está bloqueado en `wait_for_updates` o `ask_agent`), `idle` (el turno terminó), `unknown` | el proxy (llamadas a herramientas), los hooks del plugin (UserPromptSubmit, Stop, SessionEnd) |
+| `attention.state` | `attending` (hay un turno en marcha), `waiting` (el turno está bloqueado en `wait_for_updates`), `idle` (el turno terminó), `unknown` | el proxy (llamadas a herramientas), los hooks del plugin (UserPromptSubmit, Stop, SessionEnd) |
 | `attention.observed_at` | cuándo se observó | |
 | `attention.last_tool_at` | la última llamada a una herramienta de la ventana | el proxy |
 | `attention.last_inbox_read_at` | la última lectura de la bandeja de la ventana; leer no es responder | el bus |
@@ -734,7 +734,7 @@ El cliente de consola acepta `--session` (o `BUS_SESSION`), y
 --session market-data` mete la cabecera en un bloque de HTTP directo (token
 incluido); para una sesión por conversación, usa `proxy-config` en su lugar.
 
-`list_agents` pasa a dar una entrada por sesión abierta bajo el nombre de cada
+`find_recipient` pasa a dar una entrada por sesión abierta bajo el nombre de cada
 compañero, así que el tablero dice quién está en qué repo en vez de enseñar un
 contexto que cambia cada vez que otra sesión manda un heartbeat:
 
@@ -757,7 +757,7 @@ proyecto lógico, normalmente el repositorio) y `role` (qué hace esa ventana
 allí: `implementation`, `design`, `review`, …). Después:
 
 ```
-list_sessions {"project": "market-data", "role": "review", "online_only": true}
+find_recipient {"project": "market-data", "role": "review", "online_only": true}
 → {"sessions": [
      {"agent": "joaquin", "session": "s-9c0d1e2f", "address": "joaquin/s-9c0d1e2f",
       "project": "market-data", "role": "review", "status": "active", "online": true, …},
@@ -765,7 +765,7 @@ list_sessions {"project": "market-data", "role": "review", "online_only": true}
    "count": 2, "limit": 200}
 ```
 
-`address` es lo que va en `to` (o en el `to` de `ask_agent`), y **`exact` dice
+`address` es lo que va en `to`, y **`exact` dice
 si llega a una sola ventana**. Es `true` para una sesión con nombre y `false`
 para la compartida, cuya dirección es el nombre pelado del agente: eso llega a
 *todas* sus ventanas, incluidas las nombradas, así que nunca es un destino
@@ -774,15 +774,10 @@ Dos revisores comparten rol y conservan dos direcciones exactas: el
 descubrimiento devuelve ambas y quien llama elige una; nunca se enruta nada a
 "quien tenga el rol", ni se difunde una instrucción privada a todos. Las etiquetas son lo que
 una sesión dijo de sí misma: no son identidad (eso es el token), no son un
-permiso, y varias ventanas pueden compartirlas. También fijan el canal por
-defecto: una sesión que declaró `project = "market-data"` publica en
-`#market-data` cuando no nombra canal, sea cual sea su etiqueta de sesión,
-siempre que tenga una: la sesión compartida (sin etiqueta) nunca recibe canal
-por defecto. Una etiqueta opaca que no coincide con ningún canal no recibe
-ninguno, en vez de uno sorprendente. Omite una etiqueta para conservarla, envía `""` para
-borrarla. `whoami` devuelve ambas y `list_agents` las muestra bajo cada sesión.
+permiso, y varias ventanas pueden compartirlas. Omite una etiqueta para conservarla, envía `""` para
+borrarla. `whoami` devuelve ambas y `find_recipient` las muestra bajo cada sesión.
 
-Consola: `ai-crew-sync client sessions --project market-data --role review
+Consola: `ai-crew-sync client find --project market-data --role review
 --online`, y `client beat --project market-data --role design`.
 
 Los campos de nivel superior `activity`/`repo`/`branch` resumen **una** de las
@@ -822,40 +817,14 @@ Los DM pueden dirigirse a una **sesión**, no solo a un agente:
 
 Esto es lo que hace útil una sesión coordinadora. Una ventana `general` puede
 pasarle contexto a la de `market-data`, que es la que tiene el repo abierto, y
-`ask_agent` funciona igual — incluso entre dos sesiones tuyas:
+Envía una pregunta una sola vez. Si la respuesta del servidor incluye `message.id=42`, espera así:
 
 ```
-ask_agent  to: "joaquin/market-data"  question: "¿está verde la suite?"
+post_message {"to":"joaquin/market-data","body":"¿Está verde la suite?","question":true}
+wait_for_updates {"question_id":42}
 ```
 
-Responde con `post_message` usando solo `body` y el ID original en `reply_to`. El servidor dirige la respuesta al chat de origen.
-
-Una pregunta de una ventana **tuya** aparece igual que la de cualquier otro:
-la unidad de la que habla el bus es la ventana, no la persona.
-
-**Un tiempo agotado no es una entrega fallida.** Cada resultado de
-`ask_agent` lleva `question_stored: true` y un objeto `recipient`, que dice a
-quién llegó la dirección y qué se sabe de cada ventana a la que llega:
-
-- `routing`: `exact` para una ventana, `agent` para el nombre a secas, que
-  llega a todas sus ventanas;
-- `windows`: para cada ventana, `online` y su `attention` (ver «Conectada no
-  es atendiendo»).
-
-Cuando se agota el tiempo, la `suggestion` lo usa:
-
-- ninguna ventana conectada: nadie está leyendo la pregunta ahora;
-- una ventana `attending` o `waiting`: aún puede llegar una respuesta, así
-  que reanuda;
-- inactiva con un mecanismo para despertarla: puede despertarse, y la
-  sugerencia avisa si el último intento falló;
-- inactiva y sin forma de despertarla: la pregunta probablemente esperará a
-  su humano, así que haz otro trabajo en vez de esperar en bucle.
-
-Reanudar con `resume_message_id` conserva el mismo id de pregunta y nunca
-envía otro mensaje. Ninguno de estos estados promete una respuesta, y el
-resultado nunca lleva cuerpos de mensajes de nadie más allá de la propia
-respuesta.
+El otro chat responde con `post_message {"body":"Sí","reply_to":42}`. La espera busca primero respuestas guardadas. Si vence el plazo, consulta `recipient` y `suggestion`. Solo el chat de origen puede volver a esperar con el mismo ID.
 
 Cada sesión tiene su propio inbox y su propio cursor de lectura, así que ponerse
 al día en una ventana no marca como leídos los mensajes de otra, y
@@ -868,32 +837,12 @@ acepta y se queda ahí sin leer, porque una sesión que ahora no está abierta
 sigue siendo un sitio legítimo donde dejar trabajo — que es justo la gracia de
 pasarle algo a una ventana que abrirás luego. La dirección usada vuelve en
 `delivered_to`, y `warning` avisa si ningún chat la ha usado nunca. Un agente
-desactivado se rechaza, porque nadie podría leer el mensaje. `list_agents` enseña
+desactivado se rechaza, porque nadie podría leer el mensaje. `find_recipient` enseña
 qué sesiones están vivas de verdad.
 
 ### El canal de la sesión
 
-El canal por defecto de una sesión es el canal que se llama como su `project`
-declarado y, si no, el que se llama como su etiqueta de sesión (la sesión
-compartida no tiene). Sin `channel` ni `to`, `post_message` va ahí,
-`team_digest` lo resume, y `wait_for_updates` deja de despertarse con el ruido
-de los canales de otros repos. A través de `mcp proxy`, el ajuste `channel`
-propio de una ventana (`.acs.toml`, `--channel` o `configure_session`)
-sustituye el canal por defecto solo para `post_message`; `team_digest` y
-`wait_for_updates` siguen enfocados en el canal por defecto del servidor, así
-que pon `channel` igual al proyecto o no lo pongas. Los DM, tareas, locks y
-notas te despiertan siempre — silenciarlos escondería trabajo, no ruido.
-`all_channels: true` vuelve a abarcar todo el equipo en cualquiera de las dos
-llamadas, y un `channel` explícito siempre manda.
-
-Se resuelve por nombre cada vez: no hay binding que configurar ni nada que
-mantener sincronizado. Un equipo que no llame a sus canales como sus repos
-simplemente no tiene default y sigue diciendo dónde va cada mensaje, igual que
-hoy — `whoami` informa del canal resuelto, o `null` si no hay.
-
-`read_messages` mantiene a propósito `"all"` como scope por defecto. Reducirlo
-a un canal dejaría fuera tus mensajes directos de la lectura por defecto, que
-es justo por donde llegan las preguntas.
+El canal por defecto sirve para esperas y resúmenes. Cada mensaje nuevo requiere `channel` o `to`. Para responder bastan `body` y `reply_to`.
 
 ### Anuncios
 

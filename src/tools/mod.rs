@@ -32,13 +32,11 @@ pub const INSTRUCTIONS: &str = include_str!("instructions.md");
 const CORE: &[&str] = &[
     "whoami",
     "heartbeat",
-    "list_agents",
-    "list_sessions",
+    "find_recipient",
     "list_channels",
     "post_message",
     "read_messages",
     "search_messages",
-    "ask_agent",
     "notify_user",
     "subscriptions",
     "wait_for_updates",
@@ -65,8 +63,7 @@ const READ_ONLY: &[&str] = &[
     "search_messages",
     "list_tasks",
     "get_task",
-    "list_agents",
-    "list_sessions",
+    "find_recipient",
     "get_note",
     "list_notes",
     "search_notes",
@@ -208,7 +205,7 @@ fn conversation_id(meta: &rmcp::model::RequestMetaObject) -> Option<(&'static st
 #[tool_router(router = core_router, vis = "pub")]
 impl Bus {
     #[tool(
-        description = "Call this first. Shows your agent, team and chat, unread messages, pending handoffs, reminders and claimed tasks."
+        description = "Call this first. Shows your agent, team and chat, unread messages, unanswered questions, pending handoffs, reminders and claimed tasks."
     )]
     async fn whoami(
         &self,

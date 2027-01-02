@@ -138,7 +138,7 @@ review (Codex) × 2
 ```
 
 **Diseño encuentra la ventana de implementación y pide un cambio.** No
-adivinando un nombre: `list_sessions {"project": "market-data", "role":
+adivinando un nombre: `find_recipient {"project": "market-data", "role":
 "implementation"}` devuelve una entrada con su `address` exacta, y un mensaje
 a esa dirección llega a esa ventana y a ninguna hermana.
 

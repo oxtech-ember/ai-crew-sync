@@ -209,7 +209,7 @@ pub async fn whoami(pool: &PgPool, auth: &AuthCtx) -> BusResult<WhoAmI> {
     .fetch_one(pool)
     .await?;
 
-    // Resolved, not configured: what this session would post to right now.
+    // Channel focus for waits and digests.
     let default_channel = messaging::default_channel(pool, auth)
         .await?
         .map(|(_, name)| name);
@@ -234,6 +234,7 @@ pub async fn whoami(pool: &PgPool, auth: &AuthCtx) -> BusResult<WhoAmI> {
         session_identity,
         default_channel,
         unread_direct_messages: unread,
+        pending_questions: messaging::pending_questions(pool, auth).await?,
         newest_unread_direct_id: newest,
         open_claimed_tasks: claimed,
     })

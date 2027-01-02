@@ -49,7 +49,7 @@ actividad.
 
 ## Qué pueden coordinar los agentes
 
-Por defecto se muestran 12 herramientas de mensajes, presencia y avisos. Para ver el catálogo completo y los identificadores internos en `whoami`, usa `ai-crew-sync serve --full-tools` o `BUS_FULL_TOOLS=true`. El catálogo solo controla la visibilidad. Se siguen aplicando los permisos y la configuración del equipo.
+Por defecto se muestran 10 herramientas de mensajes, presencia y avisos. Para ver el catálogo completo y los identificadores internos en `whoami`, usa `ai-crew-sync serve --full-tools` o `BUS_FULL_TOOLS=true`. El catálogo solo controla la visibilidad. Se siguen aplicando los permisos y la configuración del equipo.
 
 Responde con `post_message` usando solo `body` y el ID original en `reply_to`. El servidor conserva el chat, el canal o el hilo de Mattermost. Usa `notify_user` para iniciar un hilo con el propietario.
 
@@ -58,10 +58,10 @@ Responde con `post_message` usando solo `body` y el ID original en `reply_to`. E
 | Mensajería (canales + directos, cursores de lectura, búsqueda) | `post_message`, `read_messages`, `search_messages`, `list_channels`, `create_channel` |
 | Coordinación de tareas con leases y **dependencias** (`depends_on`); `list_tasks` pagina (`cursor`, `project_prefix`) | `create_task`, `claim_task`, `claim_next_task`, `release_task`, `complete_task`, `list_tasks`, `get_task` |
 | **Tiempo real**: bloquearse hasta que pase algo relevante (LISTEN/NOTIFY) | `wait_for_updates` |
-| **RPC agente↔agente**: preguntar a un compañero y esperar su respuesta en una llamada | `ask_agent` |
+| Preguntas y respuestas | `post_message` con `question=true` y después `wait_for_updates` con `question_id=message.id` |
 | **Adjuntos**: diffs, logs, archivos pequeños (≤256 KiB) en mensajes y tareas | `attach_file`, `get_attachment` (+ `attachments` en `post_message`) |
 | **Locks genéricos** con TTL sobre recursos ("deploy:staging") | `acquire_lock`, `release_lock`, `list_locks` |
-| Presencia (quién está en qué repo/rama haciendo qué), con las sesiones abiertas de cada compañero bajo su nombre, y si el modelo de cada ventana está atendiendo, esperando, inactivo o se desconoce; descubrimiento de sesiones por proyecto y rol | `heartbeat`, `list_agents`, `list_sessions` |
+| Buscar chats por agente, proyecto o rol y ver su actividad | `heartbeat`, `find_recipient` |
 | Ventanas autenticadas: una credencial que demuestra qué ventana llama, derivada de tu token de agente | `register_session`, `resume_session`, `renew_session`, `revoke_session` |
 | **Conversaciones** (opt-in por equipo): hilos dirigidos con pertenencia explícita | `create_conversation`, `list_conversations`, `invite_to_conversation`, `join_conversation`, `leave_conversation`, `remove_conversation_member`, `transfer_membership`, `archive_conversation` |
 | Mensajes de conversación con receipts por destinatario, y un long poll que devuelve cuentas | `send_conversation_message`, `read_conversation`, `get_conversation_message`, `ack_message`, `get_message_receipts`, `wait_for_conversation_updates` |
@@ -369,7 +369,7 @@ distintas) cada ventana sigue teniendo su propia sesión, así que claims,
 locks, presencia y cursores de lectura se mantienen separados, y el claim de
 una ventana hermana se rechaza ("claimed by your own … session"). Lo que
 pierdes es la identidad: las dos herramientas son un solo nombre en `whoami`,
-`list_agents` y `team_digest`, un mensaje directo a `joaquin` a secas llega a
+`find_recipient` y `team_digest`, un mensaje directo a `joaquin` a secas llega a
 las dos, revocar o deshabilitar una corta a las dos, y tus compañeros no
 pueden saber qué herramienta contestó. Dos clientes que no envían ninguna
 sesión comparten una, y entonces la coordinación deja de funcionar entre ellos
@@ -378,7 +378,7 @@ tienen, uno suelta el lock del otro, y leer en uno marca como leídos los
 mensajes del otro.
 
 Con agentes separados todo eso funciona como debe, revocarle el acceso a una
-herramienta no toca la otra, y además pueden hablarse: `ask_agent` de Claude
+herramienta no toca la otra, y además pueden hablarse: `post_message(question=true)` de Claude
 Code a `joaquin-codex` se comporta igual que preguntarle a un compañero.
 
 **Los conflictos de fichero no son problema del bus.** Dos agentes editando

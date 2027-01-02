@@ -3,13 +3,6 @@ Show me who is around on the crew bus.
 
 Input: {{input}}
 
-Steps:
-1. Call `list_agents` with `online_only` false.
-2. Call `list_sessions` (it takes no agent filter: `project`, `role`, `online_only`, `limit` only). If an agent name was given, keep only that agent's rows from the result.
-
-Then print, online first:
-- **name** — status, activity, repo@branch, claimed task if any, last seen.
-- Under each: the addressable windows as `agent/session` with their project and role, so I can DM or `ask_agent` a specific one.
-- **Offline** agents in one line each with last seen.
-
-Do not send anything from this command; it only reports.
+Call `find_recipient` once. If given a handle, pass it as `agent`.
+Group the returned sessions by agent, online first. Show address, project, role, activity and attention.
+Flag shared addresses (`exact=false`) and offline agents. Do not send anything.

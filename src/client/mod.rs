@@ -88,6 +88,8 @@ pub enum ClientCmd {
         announce: bool,
         #[arg(long)]
         reply_to: Option<i64>,
+        #[arg(long)]
+        question: bool,
         /// Attach a file (repeatable). Max 8 files, 256 KiB each.
         #[arg(long)]
         file: Vec<std::path::PathBuf>,
@@ -107,17 +109,6 @@ pub enum ClientCmd {
         /// Output path; defaults to the attachment's filename.
         #[arg(long)]
         out: Option<std::path::PathBuf>,
-    },
-    /// Ask a teammate's agent and wait for the answer.
-    Ask {
-        to: String,
-        /// The question. Omit when resuming with --resume-id.
-        question: Option<String>,
-        #[arg(long)]
-        timeout_seconds: Option<i64>,
-        /// Keep waiting on an earlier question (its question_message_id).
-        #[arg(long)]
-        resume_id: Option<i64>,
     },
     /// Read messages ("all", "inbox", or a channel name).
     Read {
@@ -146,13 +137,10 @@ pub enum ClientCmd {
         #[arg(long)]
         topic: Option<String>,
     },
-    /// Who is on the bus and what are they doing?
-    Agents {
+    /// Find agents and exact chat addresses.
+    Find {
         #[arg(long)]
-        online: bool,
-    },
-    /// Every session in the team with its exact address, project and role.
-    Sessions {
+        agent: Option<String>,
         #[arg(long)]
         project: Option<String>,
         #[arg(long)]
@@ -208,6 +196,8 @@ pub enum ClientCmd {
     Note(NoteCmd),
     /// Block until something happens on the bus (or the timeout passes).
     Wait {
+        #[arg(long)]
+        question_id: Option<i64>,
         #[arg(long)]
         timeout_seconds: Option<i64>,
         /// Restrict to kinds: message, task, lock, note.
@@ -327,7 +317,7 @@ pub enum NoteCmd {
 pub mod mapping;
 pub mod render;
 
-use mapping::{Defaults, to_call_with};
+use mapping::to_call;
 use render::render;
 
 pub async fn run(args: ClientArgs) -> anyhow::Result<()> {
@@ -377,10 +367,7 @@ pub async fn run(args: ClientArgs) -> anyhow::Result<()> {
         .await
         .context("could not connect to the bus (check --url and --token)")?;
 
-    let defaults = Defaults {
-        channel: resolved.channel.clone(),
-    };
-    let outcome = run_command(&client, &args, &defaults).await;
+    let outcome = run_command(&client, &args).await;
     let _ = client.cancel().await;
     outcome
 }
@@ -388,7 +375,6 @@ pub async fn run(args: ClientArgs) -> anyhow::Result<()> {
 async fn run_command(
     client: &rmcp::service::RunningService<rmcp::RoleClient, ClientConfig>,
     args: &ClientArgs,
-    defaults: &Defaults,
 ) -> anyhow::Result<()> {
     // `tools` is the one command that is not a tool call.
     if matches!(args.command, ClientCmd::Tools) {
@@ -420,7 +406,7 @@ async fn run_command(
             // `tools` is handled above and is the only command that maps to
             // nothing; anything else reaching here without a mapping is a
             // missing match arm, and says so instead of panicking.
-            let Some((tool, call_args)) = to_call_with(other, defaults)? else {
+            let Some((tool, call_args)) = to_call(other)? else {
                 bail!("this subcommand has no MCP tool mapping yet");
             };
             (tool.to_string(), call_args)

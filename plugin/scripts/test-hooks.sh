@@ -399,24 +399,24 @@ out="$(drain "$SELF_SAME" sess-k market-data)"
 # Scope "all" also returns the questions this agent asked other people. One
 # sent from another window, or from a window without a session, is not "sent
 # by this window", so the drain used to block and ask the model to answer its
-# own ask_agent. Only a question addressed to this agent is one to answer.
+# own question. Only a question addressed to this agent is one to answer.
 OWN_ASK_CROSS='[{"id":33,"from":"joaquin","from_session":"coordination","to":"dani","body":"which port does the api use?","metadata":{"question":true}}]'
 OWN_ASK_NOSESSION='[{"id":34,"from":"joaquin","to":"dani","body":"is the api deployed?","metadata":{"question":true}}]'
 
 out="$(drain "$OWN_ASK_CROSS" sess-p market-data)"
 [ -z "$out" ] && ok "a question this agent asked someone else is not raised to itself" \
-    || bad "own ask_agent to another agent surfaced as incoming" "$out"
+    || bad "own question to another agent surfaced as incoming" "$out"
 
 out="$(drain "$OWN_ASK_NOSESSION" sess-q market-data)"
 [ -z "$out" ] && ok "a sessionless own question to someone else stays silent" \
-    || bad "own sessionless ask_agent surfaced as incoming" "$out"
+    || bad "own sessionless question surfaced as incoming" "$out"
 
 # The reverse pairing: a window with no session sees a question this agent
 # asked someone else from another window. Same message as the cross-session
 # case above, drained without a session name.
 out="$(drain "$OWN_ASK_CROSS" sess-r)"
 [ -z "$out" ] && ok "a sessionless window does not answer another window's own question" \
-    || bad "own cross-window ask_agent surfaced in a sessionless window" "$out"
+    || bad "own cross-window question surfaced in a sessionless window" "$out"
 
 # A single malformed message used to abort the whole comprehension and mute
 # every pending question for that turn — silently, and for as long as the bad
@@ -438,7 +438,7 @@ case "$out" in
 esac
 
 # A sibling window's reply does not settle a question addressed to THIS one.
-# find_answer requires the reply's sender_session to match when ask_agent
+# find_answer requires the reply's sender_session to match when the sender
 # targeted agent/session, so treating a sibling reply as an answer would
 # suppress the question in the only window whose reply counts — and leave the
 # asker blocked for good.
@@ -704,8 +704,8 @@ chmod +x "$WORK/bin/bus-call.sh"
 SRC="$ROOT/../../src/tools"
 if [ -d "$SRC" ]; then
     missing=""
-    for tool in whoami team_digest heartbeat list_tasks read_messages list_sessions \
-                list_agents list_channels create_channel post_message ask_agent \
+    for tool in whoami team_digest heartbeat list_tasks read_messages find_recipient \
+                list_channels create_channel post_message notify_user \
                 claim_task claim_next_task get_task complete_task release_task renew_task_lease \
                 acquire_lock release_lock list_locks get_note set_note search_notes \
                 wait_for_updates create_conversation send_conversation_message \

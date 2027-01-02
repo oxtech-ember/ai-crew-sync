@@ -361,37 +361,11 @@ pub async fn post_message(
                 "set either `channel` or `to`, not both: a message is either broadcast or direct",
             ));
         }
-        (None, None) => match default_channel(pool, auth).await? {
-            // The session works in a repository and the team has a channel for
-            // it: naming it on every call is friction with one right answer.
-            Some((id, _name)) => {
-                let names: Vec<(String,)> = sqlx::query_as(
-                    "SELECT name FROM agents WHERE team_id = $1 AND disabled_at IS NULL ORDER BY name",
-                )
-                .bind(auth.team_id)
-                .fetch_all(pool)
-                .await?;
-                (
-                    Some(id),
-                    None,
-                    None,
-                    names.into_iter().map(|r| r.0).collect::<Vec<_>>(),
-                )
-            }
-            None if auth.session.is_empty() => {
-                return Err(BusError::invalid(
-                    "set `channel` to broadcast, or `to` to send a direct message",
-                ));
-            }
-            None => {
-                return Err(BusError::invalid(format!(
-                    "set `channel` to broadcast, or `to` to send a direct message. \
-                     This session is '{}', and there is no channel of that name to \
-                     fall back on — create_channel '{}' to make it the default here.",
-                    auth.session, auth.session
-                )));
-            }
-        },
+        (None, None) => {
+            return Err(BusError::invalid(
+                "set `channel` or `to` for a new message, or `reply_to` for a reply",
+            ));
+        }
         (Some(channel), None) => {
             let id = channel_id_by_name(pool, auth.team_id, channel).await?;
             // Everyone in the team can read a channel, so report the roster.
@@ -436,7 +410,7 @@ pub async fn post_message(
             {
                 warning = Some(format!(
                     "No chat has used the address {label} yet. The message is stored, but \
-                     check the address with list_sessions."
+                     check the address with find_recipient."
                 ));
             }
             (None, Some(id), session, vec![label])
@@ -496,7 +470,7 @@ pub async fn post_message(
     })
 }
 
-/// Resolve before any default channel lookup. A private reply must never widen its audience.
+/// Resolve from the original message. A private reply must never widen its audience.
 async fn route_reply(
     pool: &PgPool,
     auth: &AuthCtx,
@@ -568,7 +542,7 @@ async fn recipient_id(
         Ok(id)
     } else {
         Err(BusError::invalid(format!(
-            "agent '{name}' is disabled and cannot read messages. Use list_agents to find \
+            "agent '{name}' is disabled and cannot read messages. Use find_recipient to find \
              another one"
         )))
     }
@@ -633,41 +607,25 @@ pub async fn find_answer(
     Ok(row.map(Into::into))
 }
 
-/// A resumed ask must point at a question the caller actually sent to the
-/// target; anything else means a mixed-up id.
-pub async fn verify_question(
+/// Only the originating chat can wait for a question. Resolve the address from storage.
+pub async fn question_target(
     pool: &PgPool,
     auth: &AuthCtx,
-    target_id: Uuid,
-    target_session: Option<&str>,
-    question_id: i64,
-) -> BusResult<()> {
-    // Sent by this session, not merely by this agent: resuming someone else's
-    // wait — even your own other window's — would hand them each other's
-    // answers.
-    // The addressee has to match too, or a question sent to one session could
-    // be resumed naming another and collect that one's answer instead.
-    let exists: Option<(i64,)> = sqlx::query_as(
-        "SELECT id FROM messages
-         WHERE id = $1 AND sender_agent_id = $2 AND recipient_agent_id = $3
-           AND COALESCE(sender_session, '') = $4
-           AND recipient_session IS NOT DISTINCT FROM $5",
+    id: i64,
+) -> BusResult<(Uuid, String, Option<String>)> {
+    sqlx::query_as(
+        r#"SELECT a.id, a.name, m.recipient_session
+           FROM messages m JOIN agents a ON a.id=m.recipient_agent_id
+           WHERE m.id=$1 AND m.team_id=$2 AND m.sender_agent_id=$3
+             AND COALESCE(m.sender_session,'')=$4 AND m.metadata @> '{"question":true}'"#,
     )
-    .bind(question_id)
+    .bind(id)
+    .bind(auth.team_id)
     .bind(auth.agent_id)
-    .bind(target_id)
     .bind(&auth.session)
-    .bind(target_session)
     .fetch_optional(pool)
-    .await?;
-    if exists.is_none() {
-        return Err(BusError::invalid(format!(
-            "message {question_id} is not a question this session sent to that exact \
-             address; pass the question_message_id returned by ask_agent in this \
-             session, with the same `to`"
-        )));
-    }
-    Ok(())
+    .await?
+    .ok_or_else(|| BusError::invalid("Use the ID of a direct question sent by this session"))
 }
 
 // ---------------------------------------------------------------- reading --

@@ -157,12 +157,12 @@ if who:
         if role or project:
             lines.append(
                 f"- This window is labelled project '{project or '-'}', role "
-                f"'{role or '-'}'. Teammates find it with list_sessions."
+                f"'{role or '-'}'. Teammates find it with find_recipient."
             )
         else:
             lines.append(
                 "- This window has no project/role label yet: set one so teammates can "
-                "find it with list_sessions (configure_session when connected through "
+                "find it with find_recipient (configure_session when connected through "
                 "`ai-crew-sync mcp proxy`, or heartbeat with project and role)."
             )
     else:
@@ -187,7 +187,7 @@ if dig:
     lines.append(f"- Team activity, last {hours}h (team_digest): {compact}")
 lines.append(
     "- Conventions: announce your work with post_message and area, claim_task before you work on a "
-    "tracked task, and ask_agent when you need a teammate's reply. "
+    "tracked task, and post_message with question=true when you need a teammate's reply. "
     "Address a specific window as 'agent/session' when the question is about work only that "
     "window can see."
 )

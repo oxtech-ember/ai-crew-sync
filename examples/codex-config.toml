@@ -16,7 +16,7 @@ args = ["mcp", "proxy"]
 tool_timeout_sec = 1900
 
 # Optional: the role every window started from this config announces, so
-# teammates can find it with list_sessions. The project label normally comes
+# teammates can find it with find_recipient. The project label normally comes
 # from the repository's .acs.toml instead.
 # args = ["mcp", "proxy", "--role", "review"]
 

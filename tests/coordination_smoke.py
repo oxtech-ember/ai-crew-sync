@@ -79,7 +79,12 @@ compact = os.getenv("BUS_FULL_TOOLS","false") != "true"
 catalogue = request("/mcp", {"id":1, "method":"tools/list","jsonrpc":"2.0","params":{}},
                     {"Authorization":"Bearer "+keys["build"],"Accept":"application/json, text/event-stream"})
 tools = {t["name"]:t for t in catalogue["result"]["tools"]}
-assert (len(tools)==12 if compact else len(tools)>=31)
+core = {"whoami","heartbeat","find_recipient","list_channels","post_message","read_messages",
+        "search_messages","notify_user","subscriptions","wait_for_updates"}
+assert (set(tools) == core if compact else core <= set(tools))
+assert not {"ask_agent","list_sessions","list_agents"}.intersection(tools)
+offline = mcp("build","find_recipient",agent="review")["sessions"]
+assert len(offline)==1 and offline[0]["address"]=="review" and not offline[0]["exact"]
 assert all(tools[n]["annotations"]["openWorldHint"] for n in ("post_message","notify_user"))
 identity = mcp("build","whoami")
 assert ("agent_id" in identity) == (not compact)
@@ -107,8 +112,10 @@ sql(f"DELETE FROM crew_history_access WHERE user_id='{uid}'")
 assert not panel(filters={"ref": ref})["messages"]
 print("Panel grants, area notices, exact reminders and replies passed")
 
-unseen = mcp("build", "ask_agent", to="review/unseen", question="Ready?", timeout_seconds=5)
-assert unseen["warning"] and not unseen["answered"]
+unseen = mcp("build", "post_message", to="review/unseen", body="Ready?", question=True)
+assert unseen["warning"]
+answer = mcp("build","wait_for_updates", question_id=int(ref), timeout_seconds=5)
+assert answer["answer"]["id"] == reply["id"]
 cli("team", "capability", "--team", slug, "--conversations", "on")
 cid = mcp("build", "create_conversation", title="Ports", private=True, invite=["review/alpha"])["id"]
 mcp("review", "join_conversation", conversation_id=cid)

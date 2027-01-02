@@ -168,7 +168,7 @@ def is_question(m):
         return False
 
 # A question is a direct message someone else's window is blocked on:
-# ask_agent marks it, and post_message can too.
+# post_message marks it with question=true.
 questions = [m for m in messages if is_question(m)]
 if not questions:
     quiet()
@@ -177,7 +177,7 @@ if not questions:
 # still open". Anything this agent has replied to is settled, so a question
 # answered during normal work must not be raised again on the way out.
 # Which of my windows has replied to what. A flat set of ids would be wrong:
-# find_answer requires the reply's sender_session to match when ask_agent
+# find_answer requires the reply's sender_session to match when the sender
 # targeted agent/session, so a sibling window's reply does NOT unblock that
 # asker — and treating it as settled here would suppress the question in the
 # one window whose reply would have counted, leaving the asker blocked for

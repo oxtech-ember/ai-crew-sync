@@ -136,7 +136,7 @@ review (Codex) × 2
 ```
 
 **Design finds the implementation window and asks for a change.** Not by
-guessing a name: `list_sessions {"project": "market-data", "role":
+guessing a name: `find_recipient {"project": "market-data", "role":
 "implementation"}` returns one entry with an exact `address`, and a message
 to it reaches that window and no sibling.
 

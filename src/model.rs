@@ -88,11 +88,12 @@ pub struct WhoAmI {
     /// work without it.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub session_identity: Option<SessionIdentity>,
-    /// Used when both to and channel are omitted. A channel matching the project takes
-    /// priority over one matching the session. If null, specify a destination.
+    /// Channel used to focus waits and digests. New messages require an explicit destination.
     pub default_channel: Option<String>,
     /// Unread messages for this chat and for the whole agent in the inbox scope.
     pub unread_direct_messages: i64,
+    /// Direct questions still awaiting your reply in the past 24 hours.
+    pub pending_questions: i64,
     /// Newest unread inbox ID for this chat, or zero if empty.
     pub newest_unread_direct_id: i64,
     /// Open tasks claimed by this chat.
@@ -116,24 +117,18 @@ pub struct AgentInfo {
     pub branch: Option<String>,
     /// Free-text description of what this agent is currently doing.
     pub activity: Option<String>,
-    /// Discovery labels the session set about itself (see `list_sessions`).
+    /// Discovery labels the session set about itself (see `find_recipient`).
     /// Absent when never set.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub project: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub role: Option<String>,
     pub last_seen: Option<String>,
-    /// True when *any* of this agent's sessions has a live presence lease.
+    /// True when this chat has a live presence lease.
     pub online: bool,
-    /// Whether the lead session's model is attending, as last observed.
+    /// Whether this chat's model is attending, as last observed.
     /// Separate from `online`: a connected chat can be idle.
     pub attention: SessionAttention,
-    /// Every working context this agent has open, most recently active first.
-    /// Absent when there is only one — the fields above already describe it.
-    /// A teammate with several entries here is working in several repositories
-    /// at once, and each one claims tasks and holds locks independently.
-    #[serde(skip_serializing_if = "Vec::is_empty", default)]
-    pub sessions: Vec<AgentSession>,
 }
 
 /// A session credential as the caller receives it. `session_token` is the
@@ -165,26 +160,6 @@ pub struct SessionIdentity {
     pub registered_at: String,
     pub expires_at: String,
     pub expires_in_seconds: i64,
-}
-
-/// One working context of an agent: what that session is doing right now.
-#[derive(Debug, Serialize, JsonSchema)]
-pub struct AgentSession {
-    /// Absent for the shared session.
-    #[serde(skip_serializing_if = "Option::is_none", default)]
-    pub session: Option<String>,
-    pub status: String,
-    pub repo: Option<String>,
-    pub branch: Option<String>,
-    pub activity: Option<String>,
-    /// Discovery labels this session set about itself. Absent when never set.
-    #[serde(skip_serializing_if = "Option::is_none", default)]
-    pub project: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none", default)]
-    pub role: Option<String>,
-    pub last_seen: Option<String>,
-    pub online: bool,
-    pub attention: SessionAttention,
 }
 
 /// What is known about whether a window's model is reading the bus, kept
@@ -228,7 +203,7 @@ pub struct SessionAttention {
     pub last_wake_at: Option<String>,
 }
 
-/// One session as `list_sessions` reports it: addressable, with its
+/// One session as `find_recipient` reports it: addressable, with its
 /// discovery labels. Two sessions may share every label and still be two
 /// entries, because the address differs.
 #[derive(Debug, Serialize, JsonSchema)]
@@ -261,13 +236,6 @@ pub struct SessionList {
     /// with `project` or `role`.
     pub count: usize,
     pub limit: i64,
-}
-
-#[derive(Debug, Serialize, JsonSchema)]
-pub struct AgentList {
-    pub agents: Vec<AgentInfo>,
-    /// Agents with at least one live session — people, not sessions.
-    pub online_count: usize,
 }
 
 // -------------------------------------------------------------- messaging --
@@ -502,6 +470,14 @@ pub struct WaitEvent {
 
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct WaitResult {
+    /// Original question, when waiting for a specific reply.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub question_id: Option<i64>,
+    /// Linked reply from the intended chat. Absent on timeout.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub answer: Option<MessageInfo>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recipient: Option<RecipientState>,
     /// True when something happened; false when the timeout elapsed quietly.
     pub woke: bool,
     pub timed_out: bool,
@@ -513,7 +489,8 @@ pub struct WaitResult {
     /// Position reached on the bus. Pass it as `since` to the next
     /// wait_for_updates so a task, lock or note change that lands between the
     /// two calls is reported instead of lost. Opaque.
-    pub resume_from: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resume_from: Option<String>,
     /// The message scope this wait watched: `all`, `inbox` or `#channel`.
     pub message_scope: String,
     /// Unread messages in that scope now, the same count the matching read
@@ -526,30 +503,6 @@ pub struct WaitResult {
     /// that you have not answered yet. Reading a question does not answer
     /// it. Reply with post_message and reply_to set to the question ID.
     pub pending_questions: i64,
-}
-
-#[derive(Debug, Serialize, JsonSchema)]
-pub struct AskResult {
-    /// True when the teammate answered before the timeout.
-    pub answered: bool,
-    /// The agent the question was addressed to.
-    pub to: String,
-    /// Id of the question message. On timeout, pass it back as
-    /// `resume_message_id` to keep waiting without re-sending the question.
-    pub question_message_id: i64,
-    /// Address warning from the initial send, if any.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub warning: Option<String>,
-    /// The linked answer from the requested agent or chat.
-    pub answer: Option<MessageInfo>,
-    /// What to do next.
-    pub suggestion: String,
-    /// The question is on the bus and stays there whether or not anyone
-    /// answers in time: a timeout is not a failed delivery.
-    pub question_stored: bool,
-    /// Who the question reached and what is known about whether anything
-    /// will read it soon. Observations, never a promise of an answer.
-    pub recipient: RecipientState,
 }
 
 /// What is known about the window(s) a question went to (#224): who the

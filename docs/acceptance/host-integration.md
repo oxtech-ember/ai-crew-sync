@@ -60,7 +60,7 @@ where the host is simulated; "untested" means neither, and is not a pass.
 What the observations above mean, and what they do not:
 
 - **Stored is not delivered.** A message is stored on the bus whatever the
-  recipient is doing, so a timed-out `ask_agent` is not a failed delivery
+  recipient is doing, so a timed-out `wait_for_updates` is not a failed delivery
   (#224).
 - **Connected is not attending.** A live proxy proves a process, not a model
   in a turn (#221).
@@ -92,7 +92,7 @@ State these to users rather than letting them discover them:
 
   Everywhere else (manual Antigravity terminals, ChatGPT desktop app threads, Codex without
   the adapter, any other MCP client) a window parked at the prompt answers
-  nothing until its human types. `list_sessions` says which case a window is
+  nothing until its human types. `find_recipient` says which case a window is
   in (`attention.wake`). The durable inbox is no exception: it makes a
   reference survive a restart, not a model wake up, and nothing on this list
   becomes supported because a broker is involved.
@@ -143,7 +143,7 @@ Neither carries a token. `BUS_TOKEN` must be **unset** for this test.
 | # | Do this | Expect |
 |---|---|---|
 | 1 | Open five conversations in the same repository: one Claude implementation, one Claude design, one Claude review, two Codex reviews. In each, ask the model to call `session_status`. | Five different `session` values, all `agent` `joaquin`, `connected: true`. No per-window export was needed. |
-| 2 | In the design window: `list_sessions` with `project: market-data`. | All five, each with its own `address`. The two Codex reviewers share `role: review` and keep distinct addresses. |
+| 2 | In the design window: `find_recipient` with `project: market-data`. | All five, each with its own `address`. The two Codex reviewers share `role: review` and keep distinct addresses. |
 | 3 | From design, send a direct message to the implementation window's exact address. | Only that window's `read_messages` returns it. The other four see nothing. |
 | 4 | Ask the implementation window to `configure_session` with a different `role`. | `session_status` shows the new role, the same `session`, and the other windows are unaffected. |
 | 5 | Close the design window. Reopen the same conversation (resume). | `session_status` reports the same `session` as before. |
@@ -159,13 +159,13 @@ Neither carries a token. `BUS_TOKEN` must be **unset** for this test.
 
 The scenario #225 asks for: the sender asks after the recipient's turn has
 ended, the recipient stays idle, and each observation is recorded separately.
-Use a second agent as the sender (`client ask`, or another window).
+Use a second agent as the sender (`client send --question`, or another window).
 
 | # | Do this | Record |
 |---|---|---|
-| 13 | Let the recipient finish its turn and leave it idle. From the sender, `list_sessions`. | The recipient's `attention.state` (`idle` where a Stop hook reports it, `attending` turning `unknown` where none does) and `attention.wake`. |
-| 14 | Sender: `ask_agent` to the recipient's exact address with a short question, default timeout. | `question_stored`, the `recipient` object and the suggestion. On a timeout: was it the "no way to be woken" or the "wake mechanism" wording, and did it match step 13? |
-| 15 | Wait without touching the recipient. | Whether a turn started on its own; `last_wake` (`requested` or `confirmed`) where a wake mechanism exists; whether and when the answer arrived (`answered`, time from the question). |
+| 13 | Let the recipient finish its turn and leave it idle. From the sender, `find_recipient`. | The recipient's `attention.state` (`idle` where a Stop hook reports it, `attending` turning `unknown` where none does) and `attention.wake`. |
+| 14 | Sender: `post_message` with the exact address and `question=true`. Pass `message.id` as `question_id` to `wait_for_updates`. | `question_id`, the `recipient` object and the suggestion. On a timeout: was it the "no way to be woken" or the "wake mechanism" wording, and did it match step 13? |
+| 15 | Wait without touching the recipient. | Whether a turn started on its own; `last_wake` (`requested` or `confirmed`) where a wake mechanism exists; whether and when the answer arrived (`answer`, time from the question). |
 | 16 | Send two direct messages within one second. | One wake, not two (bursts are coalesced). |
 | 17 | Restart the wake mechanism (a new Claude Code turn ends; restart `context codex-wake`) without new messages. | No wake for messages already woken for. |
 | 18 | Open a second window of the same agent with the same role; address only the first. | Only the addressed window wakes. |
@@ -182,7 +182,7 @@ Results on 2026-10-20:
 
 ### When a window should have woken and did not
 
-Look from the sender's side first: `list_sessions` (or `client sessions`)
+Look from the sender's side first: `find_recipient` (or `client find`)
 shows the window's `attention`.
 
 - **Claude Code, `wake: unknown`.** The watcher is not running. It starts

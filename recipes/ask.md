@@ -3,8 +3,7 @@ Ask a teammate's agent a question over the crew bus and wait for the answer.
 
 Input: {{input}}
 
-Steps:
-1. The first word of the input is the teammate's handle; the rest is the question. If the handle looks wrong (empty question, or `list_agents` does not know it), ask me to rephrase instead of guessing.
-2. Call `ask_agent` with `to` set to the handle and `question` set to the question, worded as I gave it. Use the default timeout.
-3. If it returns `answered: true`, show me the answer verbatim, attributed to the teammate.
-4. Report any `warning` about the address. If it times out, read its `suggestion` and `recipient`. Resume once with the returned `question_message_id` as `resume_message_id` only when a window is `attending` or `waiting`, or announces a wake mechanism. Otherwise, and if the resume also times out, tell me the question is stored but unanswered, what is known about the recipient (offline, idle with no way to be woken, …), and that the reply will show up in my inbox. Do not keep blocking. The problem is still mine: propose what I can do meanwhile.
+1. Check the address with `find_recipient`. For a specific chat use an address with `exact=true`.
+2. Send once with `post_message`, using `to`, the original text in `body` and `question=true`. Report any warning.
+3. Call `wait_for_updates` with `question_id` set to the returned `message.id`.
+4. Show the linked answer verbatim with its author. On timeout, report the recipient state and what you can do meanwhile. Do not resend.

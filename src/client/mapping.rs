@@ -50,22 +50,7 @@ pub(super) fn attachment_json(
     }))
 }
 
-/// The project's defaults, threaded into the calls that can use them. Only
-/// what the resolver proved local and trusted: a repository names a channel,
-/// it never names a credential.
-#[derive(Clone, Debug, Default)]
-pub struct Defaults {
-    pub channel: Option<String>,
-}
-
 pub fn to_call(cmd: &ClientCmd) -> anyhow::Result<Option<(&'static str, Value)>> {
-    to_call_with(cmd, &Defaults::default())
-}
-
-pub fn to_call_with(
-    cmd: &ClientCmd,
-    defaults: &Defaults,
-) -> anyhow::Result<Option<(&'static str, Value)>> {
     let (tool, args): (&str, Value) = match cmd {
         ClientCmd::Whoami => ("whoami", json!({})),
         ClientCmd::Tools => return Ok(None),
@@ -74,6 +59,7 @@ pub fn to_call_with(
             to,
             body,
             announce,
+            question,
             reply_to,
             file,
         } => {
@@ -81,20 +67,11 @@ pub fn to_call_with(
                 .iter()
                 .map(|p| attachment_json(p, None))
                 .collect::<anyhow::Result<Vec<_>>>()?;
-            // A message with neither --channel nor --to falls back to the
-            // project's channel, which is what .acs.toml is for. With --to
-            // it stays a direct message, and an explicit --channel wins.
-            let channel = match (channel, to) {
-                (Some(c), _) => Some(c.clone()),
-                (None, Some(_)) => None,
-                (None, None) => defaults.channel.clone(),
-            };
-            let channel = &channel;
             (
                 "post_message",
                 json!({
                     "channel": channel, "to": to, "body": body,
-                    "announce": announce, "reply_to": reply_to,
+                    "question": question, "announce": announce, "reply_to": reply_to,
                     "attachments": if attachments.is_empty() { Value::Null } else { json!(attachments) }
                 }),
             )
@@ -109,18 +86,6 @@ pub fn to_call_with(
             ("attach_file", att)
         }
         ClientCmd::Download { id, .. } => ("get_attachment", json!({"id": id})),
-        ClientCmd::Ask {
-            to,
-            question,
-            timeout_seconds,
-            resume_id,
-        } => (
-            "ask_agent",
-            json!({
-                "to": to, "question": question,
-                "timeout_seconds": timeout_seconds, "resume_message_id": resume_id
-            }),
-        ),
         ClientCmd::Read {
             scope,
             history,
@@ -138,15 +103,15 @@ pub fn to_call_with(
         ClientCmd::ChannelCreate { name, topic } => {
             ("create_channel", json!({"name": name, "topic": topic}))
         }
-        ClientCmd::Agents { online } => ("list_agents", json!({"online_only": online})),
-        ClientCmd::Sessions {
+        ClientCmd::Find {
+            agent,
             project,
             role,
             online,
             limit,
         } => (
-            "list_sessions",
-            json!({"project": project, "role": role, "online_only": online, "limit": limit}),
+            "find_recipient",
+            json!({"agent":agent,"project": project, "role": role, "online_only": online, "limit": limit}),
         ),
         ClientCmd::Beat {
             status,
@@ -174,6 +139,7 @@ pub fn to_call_with(
             json!({"status": status, "mine_only": mine, "project_prefix": prefix, "cursor": cursor}),
         ),
         ClientCmd::Wait {
+            question_id,
             timeout_seconds,
             kinds,
             all_channels,
@@ -181,7 +147,7 @@ pub fn to_call_with(
         } => (
             "wait_for_updates",
             json!({
-                "timeout_seconds": timeout_seconds,
+                "question_id":question_id,"timeout_seconds": timeout_seconds,
                 "kinds": if kinds.is_empty() { Value::Null } else { json!(kinds) },
                 "all_channels": all_channels,
                 "scope": scope
@@ -284,14 +250,9 @@ mod tests {
                 to: None,
                 body: "hi".into(),
                 announce: false,
+                question: false,
                 reply_to: None,
                 file: vec![],
-            },
-            ClientCmd::Ask {
-                to: "marta".into(),
-                question: Some("q".into()),
-                timeout_seconds: None,
-                resume_id: None,
             },
             ClientCmd::Read {
                 scope: "all".into(),
@@ -308,8 +269,8 @@ mod tests {
                 name: "dev".into(),
                 topic: None,
             },
-            ClientCmd::Agents { online: false },
-            ClientCmd::Sessions {
+            ClientCmd::Find {
+                agent: None,
                 project: None,
                 role: None,
                 online: false,
@@ -340,6 +301,7 @@ mod tests {
                 scope: None,
             }),
             ClientCmd::Wait {
+                question_id: None,
                 timeout_seconds: None,
                 kinds: vec![],
                 all_channels: false,
@@ -373,6 +335,7 @@ mod tests {
             to: Some("marta".into()),
             body: "hi".into(),
             announce: false,
+            question: false,
             reply_to: Some(7),
             file: vec![],
         });
@@ -419,6 +382,7 @@ mod tests {
     #[test]
     fn wait_omits_an_empty_kind_filter() {
         let (_, args) = mapped(ClientCmd::Wait {
+            question_id: None,
             timeout_seconds: Some(30),
             kinds: vec![],
             all_channels: false,
@@ -431,6 +395,7 @@ mod tests {
         );
 
         let (_, args) = mapped(ClientCmd::Wait {
+            question_id: None,
             timeout_seconds: None,
             kinds: vec!["message".into()],
             all_channels: false,

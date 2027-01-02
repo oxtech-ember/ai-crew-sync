@@ -4,8 +4,8 @@ use crate::{
     auth::AuthCtx,
     error::{BusError, BusResult},
     model::{
-        AgentInfo, AgentList, AgentSession, RecipientState, RecipientWindow, SessionAttention,
-        SessionEntry, SessionList, ts_opt,
+        AgentInfo, RecipientState, RecipientWindow, SessionAttention, SessionEntry, SessionList,
+        ts_opt,
     },
 };
 
@@ -71,7 +71,7 @@ pub fn attention_of(raw: &RawAttention, online: bool) -> SessionAttention {
 /// `session` narrows to one window (`agent/session`); `None` is the person,
 /// every window of theirs. Scoped by the caller's team through `agent_id`,
 /// which the caller resolved by name within its own team; exposes only what
-/// `list_sessions` already shows teammates. The asking window itself is left
+/// `find_recipient` already shows teammates. The asking window itself is left
 /// out: when you ask yourself as a person, the window blocked on the
 /// question is not one that can answer it.
 pub async fn recipient_state(
@@ -342,7 +342,7 @@ pub async fn heartbeat(
     super::sessions::guard(&mut tx, auth).await?;
 
     // Upsert on (agent_id, session), and report back the row just written.
-    // Reading it from list_agents instead would pick whichever session came
+    // Reading it from find_recipient instead would pick whichever session came
     // first alphabetically once an agent has more than one.
     let row: PresenceRow = sqlx::query_as(
         r#"
@@ -516,9 +516,6 @@ pub async fn heartbeat(
         last_seen: ts_opt(row.updated_at),
         online,
         attention: attention_of(&row.attention, online),
-        // The heartbeat reports the session it just wrote, not a survey of the
-        // agent's other contexts; list_agents is where that belongs.
-        sessions: Vec::new(),
     })
 }
 
@@ -526,7 +523,7 @@ pub async fn heartbeat(
 /// whoever they belong to. The per-heartbeat sweep above only runs when the
 /// row's *owner* comes back, so a row left by an agent that never heartbeats
 /// again — the 0.6.0 hooks wrote exactly that kind — would otherwise keep its
-/// stale `activity` projecting in `list_agents` and `team_digest` forever.
+/// stale `activity` projecting in `find_recipient` and `team_digest` forever.
 /// Server maintenance, not a tool: no auth context, all teams on purpose,
 /// same one-hour grace as the heartbeat sweep so "offline recently" still
 /// reads. Named rows are left alone — they carry real last-seen information.
@@ -540,138 +537,12 @@ pub async fn sweep_expired_shared_rows(pool: &PgPool) -> BusResult<u64> {
     Ok(res.rows_affected())
 }
 
-pub async fn list_agents(pool: &PgPool, auth: &AuthCtx, online_only: bool) -> BusResult<AgentList> {
-    // One row per (agent, session). An agent working in three repositories has
-    // three presence rows and is still one person, so the rows are folded back
-    // into one entry per agent below.
-    let rows: Vec<PresenceRow> = sqlx::query_as(
-        r#"
-        SELECT a.name,
-               a.display_name,
-               p.session,
-               p.status,
-               p.repo,
-               p.branch,
-               p.activity,
-               p.project,
-               p.role,
-               p.updated_at,
-               COALESCE(p.expires_at > now(), false) AS online,
-               p.attention, p.attention_at, p.last_tool_at, p.last_inbox_read_at,
-               p.wake, p.wake_until, p.wake_result, p.wake_result_at
-        FROM agents a
-        -- Every session, deliberately: the previous change picked a single
-        -- presence row per agent so the flat output stayed correct while it
-        -- was the only thing available. Now the rows are folded back under
-        -- their agent in Rust, so all of them are wanted here.
-        LEFT JOIN agent_presence p ON p.agent_id = a.id
-        WHERE a.team_id = $1
-          AND a.disabled_at IS NULL
-          AND (NOT $2::bool OR COALESCE(p.expires_at > now(), false))
-        -- Within an agent: live first, then a *named* session over the shared
-        -- one, then the most recent. The first row is what the top-level
-        -- fields project, and a sessionless row that keeps refreshing would
-        -- otherwise be the summary everyone reads while the real sessions sit
-        -- unread inside sessions[].
-        ORDER BY a.name,
-                 COALESCE(p.expires_at > now(), false) DESC,
-                 (COALESCE(p.session, '') <> '') DESC,
-                 p.updated_at DESC NULLS LAST
-        "#,
-    )
-    .bind(auth.team_id)
-    .bind(online_only)
-    .fetch_all(pool)
-    .await?;
-
-    // Rows arrive grouped by agent and already in the order sessions should be
-    // reported in, so one pass is enough.
-    let mut agents: Vec<AgentInfo> = Vec::new();
-    for row in rows {
-        let PresenceRow {
-            name,
-            display_name,
-            session,
-            status,
-            repo,
-            branch,
-            activity,
-            project,
-            role,
-            updated_at,
-            online,
-            attention,
-        } = row;
-        let entry = AgentSession {
-            // '' in the database, null on the wire: the shared session has no
-            // name, and reporting one would invent a context that is not there.
-            session: session.filter(|s| !s.is_empty()),
-            status: if online {
-                status.unwrap_or_else(|| "active".into())
-            } else {
-                "offline".into()
-            },
-            repo,
-            branch,
-            activity,
-            project,
-            role,
-            last_seen: ts_opt(updated_at),
-            online,
-            attention: attention_of(&attention, online),
-        };
-
-        match agents.last_mut() {
-            // The lead session — the first row for this agent — is the one the
-            // top-level fields describe.
-            Some(agent) if agent.name == name => {
-                agent.online |= entry.online;
-                agent.sessions.push(entry);
-            }
-            _ => agents.push(AgentInfo {
-                name,
-                display_name,
-                session: entry.session.clone(),
-                status: entry.status.clone(),
-                repo: entry.repo.clone(),
-                branch: entry.branch.clone(),
-                activity: entry.activity.clone(),
-                project: entry.project.clone(),
-                role: entry.role.clone(),
-                last_seen: entry.last_seen.clone(),
-                online: entry.online,
-                attention: entry.attention.clone(),
-                sessions: vec![entry],
-            }),
-        }
-    }
-
-    // With a single session the top-level fields say everything; repeating it
-    // as a one-element list is noise, and hiding it keeps the output identical
-    // to what every existing client already parses.
-    for agent in &mut agents {
-        if agent.sessions.len() < 2 {
-            agent.sessions.clear();
-        }
-    }
-
-    // People, not sessions: someone with three live sessions is one teammate
-    // online.
-    let online_count = agents.iter().filter(|a| a.online).count();
-    // Online agents first, as before; the SQL ordered by name so that grouping
-    // could be a single pass.
-    agents.sort_by(|a, b| b.online.cmp(&a.online).then_with(|| a.name.cmp(&b.name)));
-    Ok(AgentList {
-        agents,
-        online_count,
-    })
-}
-
-/// Upper bound on a `list_sessions` page; the filters exist so nobody needs it.
+/// Upper bound on a `find_recipient` page; the filters exist so nobody needs it.
 pub const MAX_SESSIONS: i64 = 1000;
 pub const DEFAULT_SESSIONS: i64 = 200;
 
 pub struct SessionFilter {
+    pub agent: Option<String>,
     pub project: Option<String>,
     pub role: Option<String>,
     pub online_only: bool,
@@ -681,7 +552,7 @@ pub struct SessionFilter {
 /// Every session in the caller's team, one entry each, addressable. The
 /// shared session (no label) is listed too: it is where clients that send no
 /// header live, and `agent` alone is its address.
-pub async fn list_sessions(
+pub async fn find_recipient(
     pool: &PgPool,
     auth: &AuthCtx,
     filter: SessionFilter,
@@ -710,19 +581,19 @@ pub async fn list_sessions(
                p.project,
                p.role,
                p.updated_at,
-               (p.expires_at > now()) AS online,
+               COALESCE(p.expires_at > now(), false) AS online,
                p.attention, p.attention_at, p.last_tool_at, p.last_inbox_read_at,
                p.wake, p.wake_until, p.wake_result, p.wake_result_at
-        FROM agent_presence p
-        JOIN agents a ON a.id = p.agent_id
+        FROM agents a
+        LEFT JOIN agent_presence p ON a.id = p.agent_id
         WHERE a.team_id = $1
-          AND a.disabled_at IS NULL
+          AND a.disabled_at IS NULL AND ($6::text IS NULL OR a.name = $6)
           AND ($2::text IS NULL OR p.project = $2)
           AND ($3::text IS NULL OR p.role = $3)
           AND (NOT $4::bool OR p.expires_at > now())
         -- Live first, then most recently active, then by address so the
         -- order is stable between calls.
-        ORDER BY (p.expires_at > now()) DESC, p.updated_at DESC, a.name, p.session
+        ORDER BY online DESC, p.updated_at DESC NULLS LAST, a.name, p.session
         LIMIT $5
         "#,
     )
@@ -731,6 +602,7 @@ pub async fn list_sessions(
     .bind(role.as_deref())
     .bind(filter.online_only)
     .bind(limit)
+    .bind(filter.agent.as_deref().map(str::trim))
     .fetch_all(pool)
     .await?;
     let sessions: Vec<SessionEntry> = rows

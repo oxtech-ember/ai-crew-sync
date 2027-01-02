@@ -80,8 +80,7 @@ recorded as failed. After submitting `turn/start`, only an explicit RPC
 refusal is retried. A lost response records failure without resubmitting.
 The turn may have started, so inspect its history before manual recovery. The next new message tries again.
 
-**What it reports.** On the window's presence (`list_sessions`,
-`list_agents`), under `attention`:
+**What it reports.** On the window's presence (`find_recipient`), under `attention`:
 
 | Field | Value |
 |---|---|
@@ -134,7 +133,7 @@ The protocol facts the adapter relies on were checked against codex-cli
 
    `--socket` overrides the daemon socket path, and `--max-secs` stops it
    after a while. It logs to stderr.
-4. Check it from any window: `list_sessions` shows the thread's window with
+4. Check it from any window: `find_recipient` shows the thread's window with
    `attention.wake: codex-adapter`.
 
 To disable it, stop the process (Ctrl-C or `kill`). Stopping it withdraws the
@@ -177,7 +176,7 @@ unsubscribed clients. They do not prove anything about Codex.
 
 | Scenario | Result |
 |---|---|
-| Idle thread, the sender asks a question with `ask_agent` | The adapter started one turn; the model read the inbox and answered "17 + 25 = 42.". 18 s from the question to the answer, no human input. |
+| Idle thread, the sender asks a direct question | The adapter started one turn; the model read the inbox and answered "17 + 25 = 42.". 18 s from the question to the answer, no human input. |
 | Same, after a restart of the adapter | Answered "6 × 7 = 42." in 16 s; `last_wake: confirmed`. |
 | DM arrives while a 30 s turn is running | The adapter waited for the running turn to end, then started the wake turn; the reply came 29 s after the DM. One turn per wake, none steered. |
 | Adapter stopped with SIGTERM, restarted, left 60 s | No new turn; the thread kept 6 turns, the same as before the restart. |

@@ -545,7 +545,6 @@ async fn tools_are_advertised_with_schemas() {
         "list_channels",
         "create_channel",
         "search_messages",
-        "ask_agent",
         "attach_file",
         "get_attachment",
         "create_task",
@@ -556,8 +555,7 @@ async fn tools_are_advertised_with_schemas() {
         "list_tasks",
         "get_task",
         "heartbeat",
-        "list_agents",
-        "list_sessions",
+        "find_recipient",
         "set_note",
         "get_note",
         "list_notes",
@@ -819,12 +817,12 @@ async fn teams_are_isolated_from_each_other() {
     let err = call_expect_error(&other_client, "get_task", json!({"key": "rotate-keys"})).await;
     assert!(err.contains("not found"), "got: {err}");
 
-    let agents = call(&other_client, "list_agents", json!({})).await;
-    let names: Vec<&str> = agents["agents"]
+    let agents = call(&other_client, "find_recipient", json!({})).await;
+    let names: Vec<&str> = agents["sessions"]
         .as_array()
         .unwrap()
         .iter()
-        .map(|a| a["name"].as_str().unwrap())
+        .map(|a| a["agent"].as_str().unwrap())
         .collect();
     assert_eq!(names, vec!["intruder"]);
 }
@@ -972,30 +970,39 @@ async fn presence_expires_and_is_visible_to_the_team() {
     )
     .await;
 
-    let seen = call(&marta, "list_agents", json!({"online_only": true})).await;
-    assert_eq!(seen["online_count"], 1);
-    assert_eq!(seen["agents"][0]["name"], "joaquin");
-    assert_eq!(seen["agents"][0]["activity"], "rewriting token refresh");
-    assert_eq!(seen["agents"][0]["repo"], "acme/api");
+    let seen = call(&marta, "find_recipient", json!({"online_only": true})).await;
+    assert_eq!(seen["count"], 1);
+    assert_eq!(seen["sessions"][0]["agent"], "joaquin");
+    assert_eq!(seen["sessions"][0]["activity"], "rewriting token refresh");
+    assert_eq!(seen["sessions"][0]["repo"], "acme/api");
 
     // A later heartbeat that omits a field keeps the previous value.
     call(&joaquin, "heartbeat", json!({"status": "blocked"})).await;
-    let seen = call(&marta, "list_agents", json!({"online_only": true})).await;
-    assert_eq!(seen["agents"][0]["status"], "blocked");
-    assert_eq!(seen["agents"][0]["repo"], "acme/api", "repo should persist");
+    let seen = call(&marta, "find_recipient", json!({"online_only": true})).await;
+    assert_eq!(seen["sessions"][0]["status"], "blocked");
+    assert_eq!(
+        seen["sessions"][0]["repo"], "acme/api",
+        "repo should persist"
+    );
 
     // When the lease lapses the agent reads as offline, not as stale-but-active.
     sqlx::query("UPDATE agent_presence SET expires_at = now() - interval '1 minute'")
         .execute(&h.pool)
         .await
         .unwrap();
-    let seen = call(&marta, "list_agents", json!({})).await;
-    assert_eq!(seen["online_count"], 0);
-    let joaquin_row = seen["agents"]
+    let seen = call(&marta, "find_recipient", json!({})).await;
+    assert!(
+        seen["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|s| s["online"] == false)
+    );
+    let joaquin_row = seen["sessions"]
         .as_array()
         .unwrap()
         .iter()
-        .find(|a| a["name"] == "joaquin")
+        .find(|a| a["agent"] == "joaquin")
         .unwrap();
     assert_eq!(joaquin_row["status"], "offline");
 
@@ -1298,117 +1305,34 @@ async fn a_replay_is_never_skipped_by_messages_or_a_backlog() {
 }
 
 #[tokio::test]
-async fn ask_agent_returns_the_teammates_answer() {
-    let h = require_db!("t_ask");
-    let a = seed_agent(&h.pool, "acme", "joaquin").await;
-    let b = seed_agent(&h.pool, "acme", "marta").await;
-    let joaquin = connect(&h.base, &a).await;
-    let marta = connect(&h.base, &b).await;
-
-    // Joaquin asks and blocks; Marta reads the question and replies to it.
-    let asker = {
-        let base = h.base.clone();
-        let token = a.clone();
-        tokio::spawn(async move {
-            let client = connect(&base, &token).await;
-            let started = std::time::Instant::now();
-            let result = call(
-                &client,
-                "ask_agent",
-                json!({"to": "marta", "question": "does staging run pg16?", "timeout_seconds": 20}),
-            )
-            .await;
-            let _ = client.cancel().await;
-            (result, started.elapsed())
-        })
-    };
-
-    tokio::time::sleep(std::time::Duration::from_millis(700)).await;
-    let inbox = call(&marta, "read_messages", json!({"scope": "inbox"})).await;
-    let question = inbox["messages"]
-        .as_array()
-        .unwrap()
-        .last()
-        .unwrap()
-        .clone();
-    assert_eq!(
-        question["metadata"]["question"], true,
-        "the question DM is marked as such: {question:?}"
-    );
-    call(
-        &marta,
+async fn a_question_survives_reading_and_timeout_until_a_linked_reply() {
+    let h = require_db!("t_question");
+    let a = connect(&h.base, &seed_agent(&h.pool, "acme", "alex").await).await;
+    let b = connect(&h.base, &seed_agent(&h.pool, "acme", "bea").await).await;
+    let sent = call(
+        &a,
         "post_message",
-        json!({"to": "joaquin", "body": "yes, since yesterday", "reply_to": question["id"]}),
+        json!({"to":"bea","body":"Ready?","question":true}),
     )
     .await;
+    let id = &sent["message"]["id"];
+    let wait = json!({"question_id":id, "timeout_seconds":5});
 
-    let (result, elapsed) = asker.await.unwrap();
-    assert_eq!(result["answered"], true, "{result:?}");
-    assert_eq!(result["answer"]["from"], "marta");
-    assert_eq!(result["answer"]["body"], "yes, since yesterday");
-    assert!(
-        elapsed < std::time::Duration::from_secs(10),
-        "answered by event, not by timeout (took {elapsed:?})"
-    );
+    call(&b, "read_messages", json!({"scope":"inbox"})).await;
+    assert_eq!(call(&b, "whoami", json!({})).await["pending_questions"], 1);
+    call(&b, "post_message", json!({"to":"alex","body":"Unrelated"})).await;
+    let timeout = call(&a, "wait_for_updates", wait.clone()).await;
+    assert_eq!(timeout["timed_out"], true);
+    assert_eq!(timeout["recipient"]["routing"], "agent");
 
-    // Timeout path: no answer in time, then resume picks up a late answer.
-    // An unrelated message in between is not that answer.
-    let timed = call(
-        &joaquin,
-        "ask_agent",
-        json!({"to": "marta", "question": "and prod?", "timeout_seconds": 5}),
-    )
-    .await;
-    assert_eq!(timed["answered"], false, "{timed:?}");
-    let qid = timed["question_message_id"].as_i64().unwrap();
-    assert!(
-        timed["suggestion"]
-            .as_str()
-            .unwrap()
-            .contains(&qid.to_string()),
-        "timeout suggestion tells how to resume: {timed:?}"
-    );
-
-    call(
-        &marta,
-        "post_message",
-        json!({"to": "joaquin", "body": "lunch at one?"}),
-    )
-    .await;
-    let unrelated = call(
-        &joaquin,
-        "ask_agent",
-        json!({"to": "marta", "resume_message_id": qid, "timeout_seconds": 5}),
-    )
-    .await;
-    assert_eq!(unrelated["answered"], false, "{unrelated:?}");
-
-    call(
-        &marta,
-        "post_message",
-        json!({"to": "joaquin", "body": "prod is still on pg15", "reply_to": qid}),
-    )
-    .await;
-    let resumed = call(
-        &joaquin,
-        "ask_agent",
-        json!({"to": "marta", "resume_message_id": qid, "timeout_seconds": 5}),
-    )
-    .await;
-    assert_eq!(resumed["answered"], true, "{resumed:?}");
-    assert_eq!(resumed["answer"]["body"], "prod is still on pg15");
-
-    // Asking the window you are calling from is refused: nothing would ever
-    // read the question, so the call could only ever time out. Asking another
-    // of your own sessions is a different thing and is allowed — see
-    // only_the_chat_that_was_asked_can_answer.
-    let err = call_expect_error(
-        &joaquin,
-        "ask_agent",
-        json!({"to": "joaquin", "question": "hi"}),
-    )
-    .await;
-    assert!(err.contains("this session"), "{err}");
+    let reply = call(&b, "post_message", json!({"reply_to":id,"body":"Yes"})).await;
+    let result = call(&a, "wait_for_updates", wait).await;
+    assert_eq!(result["answer"]["id"], reply["message"]["id"]);
+    assert!(result.get("resume_from").is_none());
+    let me = call(&b, "whoami", json!({})).await;
+    assert_eq!(me["pending_questions"], 0);
+    assert_eq!(me["unread_direct_messages"], 0, "waiting sent a duplicate");
+    h.shutdown().await;
 }
 
 #[tokio::test]
@@ -2916,8 +2840,8 @@ async fn tool_metadata_separates_two_chats_on_one_connection() {
     for chat in ["a", "b"] {
         from_chat(&client, chat, "heartbeat", json!({"repo":chat})).await;
     }
-    let board = call(&client, "list_agents", json!({})).await;
-    assert_eq!(board["agents"][0]["sessions"].as_array().unwrap().len(), 2);
+    let board = call(&client, "find_recipient", json!({})).await;
+    assert_eq!(board["sessions"].as_array().unwrap().len(), 2);
     let args = json!({"name":"test-resource"});
     for (chat, allowed) in [("a", true), ("b", false), ("a", true)] {
         let lock = from_chat(&client, chat, "acquire_lock", args.clone()).await;
@@ -2954,87 +2878,52 @@ async fn presence_is_tracked_per_session_not_per_person() {
     call(
         &market,
         "heartbeat",
-        json!({"repo": "Layer-V/market-data", "branch": "devops/scanning"}),
+        json!({"repo": "Layer-V/market-data", "activity":"building"}),
     )
     .await;
     call(
         &core,
         "heartbeat",
-        json!({"repo": "Layer-V/core-manager", "branch": "issue-151"}),
+        json!({"repo": "Layer-V/core-manager", "activity":"reviewing"}),
     )
     .await;
 
-    // Before this change the second heartbeat overwrote the first, and the
-    // board showed one repo flapping between the two.
-    let seen = call(&market, "list_agents", json!({})).await;
-    let joaquin = seen["agents"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|a| a["name"] == "joaquin")
-        .expect("joaquin is on the bus");
-
-    let sessions = joaquin["sessions"].as_array().expect("two contexts listed");
-    assert_eq!(
-        sessions.len(),
-        2,
-        "one entry per working context: {joaquin}"
-    );
-    let mut repos: Vec<&str> = sessions
-        .iter()
-        .map(|s| s["repo"].as_str().unwrap_or_default())
-        .collect();
-    repos.sort_unstable();
-    assert_eq!(repos, ["Layer-V/core-manager", "Layer-V/market-data"]);
-
-    let mut labels: Vec<&str> = sessions
-        .iter()
-        .map(|s| s["session"].as_str().unwrap_or_default())
-        .collect();
-    labels.sort_unstable();
-    assert_eq!(labels, ["core-manager", "market-data"]);
-
-    // One person, not two: three live sessions across two people is two online.
     let dani_client = connect(&h.base, &dani).await;
+    call(&dani_client, "heartbeat", json!({"activity":"triaging"})).await;
+    let seen = call(&market, "find_recipient", json!({"agent":"joaquin"})).await;
+    let sessions = seen["sessions"].as_array().unwrap();
+    assert_eq!(sessions.len(), 2);
+    for chat in ["market-data", "core-manager"] {
+        assert!(
+            sessions
+                .iter()
+                .any(|row| row["address"] == format!("joaquin/{chat}")
+                    && row["repo"] == format!("Layer-V/{chat}"))
+        );
+    }
+    let solo = session_entry(&market, "dani").await;
+    assert_eq!(solo["exact"], false);
+    assert_eq!(solo["activity"], "triaging");
+
+    // The digest shows one line per agent, preferring named chats over newer shared activity.
     call(
-        &dani_client,
+        &shared,
         "heartbeat",
-        json!({"repo": "Layer-V/core-manager"}),
+        json!({"activity":"old shared activity"}),
     )
     .await;
-    let seen = call(&market, "list_agents", json!({})).await;
-    assert_eq!(
-        seen["online_count"], 2,
-        "online_count counts teammates, not sessions: {seen}"
-    );
-
-    // An agent with a single shared session keeps the flat shape it had before
-    // sessions existed. Asserted on the JSON keys rather than on values,
-    // because `value["absent"]` and `value["x"] == null` read the same from a
-    // test and very differently from a client.
-    let dani_row = seen["agents"]
+    let digest = call(&market, "team_digest", json!({"hours":1})).await;
+    let rows: Vec<_> = digest["agents_seen"]
         .as_array()
         .unwrap()
         .iter()
-        .find(|a| a["name"] == "dani")
-        .unwrap();
-    let keys: Vec<&String> = dani_row.as_object().unwrap().keys().collect();
-    assert!(
-        !keys.iter().any(|k| *k == "session" || *k == "sessions"),
-        "the shared session must add no key at all, before or after: {keys:?}"
-    );
-    assert_eq!(dani_row["repo"], "Layer-V/core-manager");
-
-    // The digest reads presence too, and it is keyed per session now: a person
-    // in two repositories must still appear once in the catch-up.
-    let digest = call(&market, "team_digest", json!({"hours": 1})).await;
-    let joaquins = digest["agents_seen"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|a| a["name"] == "joaquin")
-        .count();
-    assert_eq!(joaquins, 1, "one line per teammate in a catch-up: {digest}");
+        .filter(|row| row["name"] == "joaquin")
+        .collect();
+    assert_eq!(rows.len(), 1);
+    assert!(matches!(
+        rows[0]["activity"].as_str(),
+        Some("building" | "reviewing")
+    ));
 
     // One session going stale leaves the others alone.
     sqlx::query(
@@ -3044,14 +2933,26 @@ async fn presence_is_tracked_per_session_not_per_person() {
     .execute(&h.pool)
     .await
     .unwrap();
-    let seen = call(&market, "list_agents", json!({"online_only": true})).await;
-    let joaquin = seen["agents"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|a| a["name"] == "joaquin")
-        .expect("the live session keeps joaquin online");
-    assert_eq!(joaquin["repo"], "Layer-V/market-data");
+    let seen = call(
+        &market,
+        "find_recipient",
+        json!({"agent":"joaquin","online_only":true}),
+    )
+    .await;
+    assert!(
+        seen["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["address"] == "joaquin/market-data")
+    );
+    assert!(
+        !seen["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["address"] == "joaquin/core-manager")
+    );
     h.shutdown().await;
 }
 
@@ -3243,49 +3144,28 @@ async fn only_the_chat_that_was_asked_can_answer() {
     let api = connect_with_session(&h.base, &token, "api").await;
     let web = connect_with_session(&h.base, &token, "web").await;
 
-    let answer = async {
-        let mut question = Value::Null;
-        for _ in 0..40 {
-            let inbox = call(&api, "read_messages", json!({"scope": "inbox"})).await;
-            if let Some(m) = inbox["messages"].as_array().and_then(|a| a.first()) {
-                question = m.clone();
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        }
-        assert_eq!(question["from_session"], "general", "{question}");
-        call_expect_error(
-            &web,
-            "post_message",
-            json!({"body": "wrong window", "reply_to": question["id"]}),
-        )
-        .await;
-        call(
-            &api,
-            "post_message",
-            json!({"body": "0009 applied", "reply_to": question["id"]}),
-        )
-        .await;
-    };
-    let ask = call(
+    let sent = call(
         &general,
-        "ask_agent",
-        json!({"to": "joaquin/api", "question": "did the migration land?",
-               "timeout_seconds": 20}),
-    );
-    let (out, ()) = tokio::join!(ask, answer);
-    assert_eq!(out["answered"], true, "{out}");
-    assert_eq!(out["answer"]["body"], "0009 applied", "{out}");
-    assert_eq!(out["answer"]["from_session"], "api", "{out}");
-
-    // And the address resumed must be the address asked.
-    let err = call_expect_error(
-        &general,
-        "ask_agent",
-        json!({"to": "joaquin/web", "resume_message_id": out["question_message_id"]}),
+        "post_message",
+        json!({"to":"joaquin/api","body":"Applied?","question":true}),
     )
     .await;
-    assert!(err.contains("exact address"), "{err}");
+    let id = &sent["message"]["id"];
+    let wait = json!({"question_id":id});
+    let reply = json!({"reply_to":id,"body":"Applied"});
+    call_expect_error(&web, "post_message", reply.clone()).await;
+    call_expect_error(&web, "wait_for_updates", wait.clone()).await;
+
+    let (out, _) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(
+            call(&general, "wait_for_updates", wait),
+            call(&api, "post_message", reply)
+        )
+    })
+    .await
+    .expect("reply should wake the sender before the server timeout");
+    assert_eq!(out["answer"]["from_session"], "api");
+    assert_eq!(out["recipient"]["routing"], "exact");
     h.shutdown().await;
 }
 
@@ -3345,7 +3225,7 @@ async fn a_wait_ignores_messages_between_other_chats() {
 }
 
 #[tokio::test]
-async fn a_session_posts_to_and_watches_the_channel_named_after_it() {
+async fn a_session_watches_its_channel_but_requires_an_explicit_destination() {
     let h = require_db!("t_session_channel");
     let token = seed_agent(&h.pool, "layerv", "joaquin").await;
     let dani = seed_agent(&h.pool, "layerv", "dani").await;
@@ -3356,7 +3236,7 @@ async fn a_session_posts_to_and_watches_the_channel_named_after_it() {
     // No channel of that name yet: the error says what to do about it.
     let err = call_expect_error(&market, "post_message", json!({"body": "hello"})).await;
     assert!(
-        err.contains("market-data") && err.contains("create_channel"),
+        err.contains("channel") && err.contains("to"),
         "the refusal must name the session and the fix: {err}"
     );
 
@@ -3367,7 +3247,13 @@ async fn a_session_posts_to_and_watches_the_channel_named_after_it() {
     let me = call(&market, "whoami", json!({})).await;
     assert_eq!(me["default_channel"], "market-data");
 
-    let posted = call(&market, "post_message", json!({"body": "feed is wired"})).await;
+    call_expect_error(&market, "post_message", json!({"body":"missing address"})).await;
+    let posted = call(
+        &market,
+        "post_message",
+        json!({"channel":"market-data","body":"feed is wired"}),
+    )
+    .await;
     assert_eq!(posted["message"]["channel"], "market-data");
 
     // An explicit channel always wins.
@@ -3673,78 +3559,6 @@ async fn an_empty_activity_clears_it_and_dead_rows_are_swept() {
 }
 
 #[tokio::test]
-async fn the_summary_projects_a_named_session_over_the_shared_row() {
-    let h = require_db!("t_projection");
-    let token = seed_agent(&h.pool, "layerv", "dani").await;
-    let reader = seed_agent(&h.pool, "layerv", "joaquin").await;
-
-    let shared = connect(&h.base, &token).await;
-    let repo = connect_with_session(&h.base, &token, "risk-engine").await;
-    let joaquin = connect(&h.base, &reader).await;
-
-    // The shape dani hit: a sessionless row carrying an old activity that
-    // keeps refreshing, alongside a real session doing real work.
-    call(
-        &shared,
-        "heartbeat",
-        json!({"repo": "Layer-V/old", "activity": "stopping for the day"}),
-    )
-    .await;
-    call(
-        &repo,
-        "heartbeat",
-        json!({"repo": "Layer-V/risk-engine", "activity": "implementing #169"}),
-    )
-    .await;
-    // Refresh the sessionless row last, so "most recently updated" would pick it.
-    call(&shared, "heartbeat", json!({})).await;
-
-    let seen = call(&joaquin, "list_agents", json!({})).await;
-    let dani = seen["agents"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|a| a["name"] == "dani")
-        .expect("dani is on the bus");
-
-    assert_eq!(
-        dani["activity"], "implementing #169",
-        "the summary must project the named session, not the shared row: {dani}"
-    );
-    assert_eq!(dani["repo"], "Layer-V/risk-engine");
-    assert_eq!(dani["session"], "risk-engine");
-    // Nothing is hidden: both rows are still listed underneath.
-    assert_eq!(dani["sessions"].as_array().unwrap().len(), 2);
-
-    // team_digest reads presence too, and every session reads the digest at
-    // start-up — the same wrong row there tells the whole team a stale line.
-    let digest = call(&joaquin, "team_digest", json!({"hours": 1})).await;
-    let line = digest["agents_seen"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|a| a["name"] == "dani")
-        .expect("dani in the digest")["activity"]
-        .clone();
-    assert_eq!(line, "implementing #169", "{digest}");
-
-    // With no named session at all, the shared row is still the answer rather
-    // than nothing.
-    let solo = seed_agent(&h.pool, "layerv", "carlos").await;
-    let carlos = connect(&h.base, &solo).await;
-    call(&carlos, "heartbeat", json!({"activity": "triaging"})).await;
-    let seen = call(&joaquin, "list_agents", json!({})).await;
-    let row = seen["agents"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|a| a["name"] == "carlos")
-        .unwrap();
-    assert_eq!(row["activity"], "triaging");
-    h.shutdown().await;
-}
-
-#[tokio::test]
 async fn the_sweeper_clears_long_dead_shared_rows() {
     let mut h = require_db!("t_presence_sweep");
     let _dani = seed_agent(&h.pool, "layerv", "dani").await;
@@ -3810,12 +3624,12 @@ async fn the_sweeper_clears_long_dead_shared_rows() {
 
     // What the team actually reads no longer carries the stale line.
     let carlos = connect(&h.base, &reader).await;
-    let seen = call(&carlos, "list_agents", json!({})).await;
-    let dani = seen["agents"]
+    let seen = call(&carlos, "find_recipient", json!({})).await;
+    let dani = seen["sessions"]
         .as_array()
         .unwrap()
         .iter()
-        .find(|a| a["name"] == "dani")
+        .find(|a| a["agent"] == "dani")
         .expect("dani is still on the roster");
     assert_eq!(
         dani["activity"],
@@ -4993,42 +4807,6 @@ async fn local_profiles_resolve_and_verify_against_the_bus() {
     let v = context::verify(&r).await.unwrap();
     assert_eq!(v.agent, "marta");
 
-    // The project's channel is not decoration: a message with neither
-    // --channel nor --to goes there.
-    let defaults = ai_crew_sync::client::mapping::Defaults {
-        channel: r.channel.clone(),
-    };
-    let (tool, args) = ai_crew_sync::client::mapping::to_call_with(
-        &ai_crew_sync::client::ClientCmd::Send {
-            channel: None,
-            to: None,
-            body: "from the project".into(),
-            announce: false,
-            reply_to: None,
-            file: vec![],
-        },
-        &defaults,
-    )
-    .unwrap()
-    .expect("send maps to a tool");
-    assert_eq!(tool, "post_message");
-    assert_eq!(args["channel"], "api", "the .acs.toml channel is used");
-    // A direct message stays direct, and an explicit channel still wins.
-    let (_, args) = ai_crew_sync::client::mapping::to_call_with(
-        &ai_crew_sync::client::ClientCmd::Send {
-            channel: None,
-            to: Some("marta".into()),
-            body: "hi".into(),
-            announce: false,
-            reply_to: None,
-            file: vec![],
-        },
-        &defaults,
-    )
-    .unwrap()
-    .unwrap();
-    assert!(args["channel"].is_null(), "a DM is not redirected: {args}");
-
     // The secret never appears in the redacted view.
     let shown = serde_json::to_string(&r.redacted()).unwrap();
     assert!(!shown.contains(&fresh.token[5..]));
@@ -5101,7 +4879,7 @@ async fn sessions_are_discoverable_by_project_and_role_and_addressed_exactly() {
     // Discovery: by project, by role, by both; every window separately.
     let all = call(
         &clients[0],
-        "list_sessions",
+        "find_recipient",
         json!({"project": "market-data"}),
     )
     .await;
@@ -5134,7 +4912,7 @@ async fn sessions_are_discoverable_by_project_and_role_and_addressed_exactly() {
 
     let reviewers = call(
         &clients[0],
-        "list_sessions",
+        "find_recipient",
         json!({"project": "market-data", "role": "review", "online_only": true}),
     )
     .await;
@@ -5156,7 +4934,7 @@ async fn sessions_are_discoverable_by_project_and_role_and_addressed_exactly() {
     );
     assert_eq!(reviewers["count"], 3);
 
-    let design = call(&clients[0], "list_sessions", json!({"role": "Design"})).await;
+    let design = call(&clients[0], "find_recipient", json!({"role": "Design"})).await;
     assert_eq!(
         design["sessions"].as_array().unwrap().len(),
         1,
@@ -5164,7 +4942,7 @@ async fn sessions_are_discoverable_by_project_and_role_and_addressed_exactly() {
     );
     assert_eq!(design["sessions"][0]["address"], "joaquin/s-5e6f7a8b");
 
-    // whoami and list_agents carry the labels too.
+    // whoami and find_recipient carry the labels too.
     let me = call(&clients[1], "whoami", json!({})).await;
     assert_eq!(me["project"], "market-data");
     assert_eq!(me["role"], "design");
@@ -5175,22 +4953,6 @@ async fn sessions_are_discoverable_by_project_and_role_and_addressed_exactly() {
     assert!(plain.get("project").is_none(), "{plain}");
     assert!(plain.get("role").is_none(), "{plain}");
     let _ = unlabelled.cancel().await;
-    let roster = call(&clients[0], "list_agents", json!({})).await;
-    let joaquin = roster["agents"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|a| a["name"] == "joaquin")
-        .unwrap();
-    assert!(
-        joaquin["sessions"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|s| s["role"] == "design"),
-        "{joaquin}"
-    );
-
     // The default channel follows the project label, not the opaque id.
     call(
         &clients[0],
@@ -5203,7 +4965,7 @@ async fn sessions_are_discoverable_by_project_and_role_and_addressed_exactly() {
     let posted = call(
         &clients[0],
         "post_message",
-        json!({"body": "posted by default"}),
+        json!({"channel":"market-data","body":"project news"}),
     )
     .await;
     assert_eq!(posted["message"]["channel"], "market-data");
@@ -5227,7 +4989,7 @@ async fn sessions_are_discoverable_by_project_and_role_and_addressed_exactly() {
     .await;
     let mixed = call(
         &clients[0],
-        "list_sessions",
+        "find_recipient",
         json!({"project": "core-manager", "online_only": true}),
     )
     .await;
@@ -5252,7 +5014,7 @@ async fn sessions_are_discoverable_by_project_and_role_and_addressed_exactly() {
 
     // Another team sees none of it.
     let eve = connect_with_session(&h.base, &outsider, "s-eve").await;
-    let theirs = call(&eve, "list_sessions", json!({"project": "market-data"})).await;
+    let theirs = call(&eve, "find_recipient", json!({"project": "market-data"})).await;
     assert_eq!(theirs["count"], 0);
     let err = call_expect_error(
         &eve,
@@ -5431,7 +5193,7 @@ async fn proxy_gives_each_conversation_its_own_session_and_forwards_as_the_profi
         "session_status",
         "whoami",
         "post_message",
-        "list_sessions",
+        "find_recipient",
     ] {
         assert!(names.contains(&expected.to_owned()), "{names:?}");
     }
@@ -5452,7 +5214,7 @@ async fn proxy_gives_each_conversation_its_own_session_and_forwards_as_the_profi
     // Discovery sees both windows with their roles and exact addresses.
     let found = call(
         &direct,
-        "list_sessions",
+        "find_recipient",
         json!({"project": "market-data", "online_only": true}),
     )
     .await;
@@ -5489,7 +5251,7 @@ async fn proxy_gives_each_conversation_its_own_session_and_forwards_as_the_profi
     assert_eq!(changed["status"]["session"], sb["session"]);
     assert_eq!(changed["status"]["role"], "design");
     assert!(changed["previous"].is_null(), "no identity change");
-    let design = call(&direct, "list_sessions", json!({"role": "design"})).await;
+    let design = call(&direct, "find_recipient", json!({"role": "design"})).await;
     assert_eq!(design["count"], 1);
     assert_eq!(design["sessions"][0]["address"], sb["address"]);
     assert_eq!(
@@ -5512,7 +5274,7 @@ async fn proxy_gives_each_conversation_its_own_session_and_forwards_as_the_profi
     assert_eq!(mine["tasks"][0]["claimed_session"], sa["session"], "{mine}");
     let still = call(
         &direct,
-        "list_sessions",
+        "find_recipient",
         json!({"role": "implementation", "online_only": true}),
     )
     .await;
@@ -6410,8 +6172,7 @@ async fn proxy_switches_profiles_only_after_verification_and_never_across_teams(
     // The window's own channel is applied to a message that names none, so
     // the default the instructions advertise is the one the bus sees.
     call(&p, "create_channel", json!({"name": "api"})).await;
-    let posted = call(&p, "post_message", json!({"body": "from the window"})).await;
-    assert_eq!(posted["message"]["channel"], "api");
+    call_expect_error(&p, "post_message", json!({"body":"no address"})).await;
     // An explicit channel and a direct message are untouched.
     call(&p, "create_channel", json!({"name": "other"})).await;
     let elsewhere = call(
@@ -15542,64 +15303,6 @@ async fn a_channel_wait_wakes_on_that_channel_only() {
     h.shutdown().await;
 }
 
-/// Pending questions are their own state (#223): reading a question does
-/// not answer it, and a reply does.
-#[tokio::test]
-async fn pending_questions_survive_a_read_and_clear_on_a_reply() {
-    let h = require_db!("t_wait_pending_questions");
-    let joaquin = connect(&h.base, &seed_agent(&h.pool, "acme", "joaquin").await).await;
-    let marta = connect(&h.base, &seed_agent(&h.pool, "acme", "marta").await).await;
-    let asked = call(
-        &marta,
-        "post_message",
-        json!({"to": "joaquin", "body": "can I deploy?", "metadata": {"question": true}}),
-    )
-    .await;
-    let question_id = asked["message"]["id"].as_i64().unwrap();
-    call(
-        &marta,
-        "post_message",
-        json!({"to": "joaquin", "body": "fyi only"}),
-    )
-    .await;
-
-    let first = call(
-        &joaquin,
-        "wait_for_updates",
-        json!({"timeout_seconds": 5, "scope": "inbox"}),
-    )
-    .await;
-    assert_eq!(first["pending_questions"], 1, "{first}");
-
-    call(&joaquin, "read_messages", json!({"scope": "inbox"})).await;
-    let read = call(
-        &joaquin,
-        "wait_for_updates",
-        json!({"timeout_seconds": 5, "scope": "inbox", "kinds": ["message"]}),
-    )
-    .await;
-    assert_eq!(
-        read["timed_out"], true,
-        "a pending question woke the wait: {read}"
-    );
-    assert_eq!(read["pending_questions"], 1, "reading answered it: {read}");
-
-    call(
-        &joaquin,
-        "post_message",
-        json!({"to": "marta", "body": "yes", "reply_to": question_id}),
-    )
-    .await;
-    let answered = call(
-        &joaquin,
-        "wait_for_updates",
-        json!({"timeout_seconds": 5, "scope": "inbox", "kinds": ["message"]}),
-    )
-    .await;
-    assert_eq!(answered["pending_questions"], 0, "{answered}");
-    h.shutdown().await;
-}
-
 /// Through the proxy, a long inbox wait keeps its scope from slice to slice:
 /// channel backlog does not end it early, and a direct message after the
 /// first slice still wakes it (#223).
@@ -15700,9 +15403,9 @@ async fn read_with_names_a_keyword_channel_unambiguously() {
 
 // --------------------------------------------------- attention (#221) --
 
-/// The entry for `address` in a teammate's `list_sessions`.
+/// The entry for `address` in a teammate's `find_recipient`.
 async fn session_entry(observer: &Client, address: &str) -> Value {
-    let list = call(observer, "list_sessions", json!({})).await;
+    let list = call(observer, "find_recipient", json!({})).await;
     list["sessions"]
         .as_array()
         .unwrap()
@@ -15855,13 +15558,13 @@ async fn connectivity_and_attention_are_reported_apart() {
         "a lapsed wake still shown: {e}"
     );
 
-    // list_agents carries it too, and nonsense is refused with the choices.
-    let agents = call(&marta, "list_agents", json!({})).await;
-    let joaquin = agents["agents"]
+    // find_recipient carries it too, and nonsense is refused with the choices.
+    let agents = call(&marta, "find_recipient", json!({})).await;
+    let joaquin = agents["sessions"]
         .as_array()
         .unwrap()
         .iter()
-        .find(|a| a["name"] == "joaquin")
+        .find(|a| a["agent"] == "joaquin")
         .unwrap()
         .clone();
     assert!(joaquin["attention"]["state"].is_string(), "{joaquin}");
@@ -16618,163 +16321,6 @@ async fn the_codex_adapter_refuses_what_codex_did_not_bind() {
         let _ = c.cancel().await;
     }
     let _ = std::fs::remove_dir_all(&dir);
-    h.shutdown().await;
-}
-
-// ------------------------------------------- ask_agent recipient (#224) --
-
-/// A timed-out question says what is known about the recipient instead of
-/// implying an answer is coming (#224): offline, attending, idle without a
-/// wake mechanism, idle with one (and a failed last wake) read differently;
-/// the question is always stored, and resuming never re-sends it.
-#[tokio::test]
-async fn a_timed_out_question_explains_the_recipients_state() {
-    let h = require_db!("t_ask_recipient");
-    let token = seed_agent(&h.pool, "acme", "codex").await;
-    let marta = connect(&h.base, &seed_agent(&h.pool, "acme", "marta").await).await;
-    let ask = |to: &'static str| {
-        let marta = &marta;
-        async move {
-            call(
-                marta,
-                "ask_agent",
-                json!({"to": to, "question": "ready?", "timeout_seconds": 5}),
-            )
-            .await
-        }
-    };
-
-    // Never connected: stored, nobody reading.
-    let r = ask("codex/api").await;
-    assert_eq!(r["answered"], false, "{r}");
-    assert_eq!(r["question_stored"], true, "{r}");
-    assert_eq!(r["recipient"]["routing"], "exact", "{r}");
-    assert!(
-        r["recipient"]["windows"].as_array().unwrap().is_empty(),
-        "{r}"
-    );
-    let s = r["suggestion"].as_str().unwrap();
-    assert!(s.contains("no window of theirs is connected"), "{s}");
-
-    // Connected, its turn ended, no wake mechanism.
-    let api = connect_with_session(&h.base, &token, "api").await;
-    call(&api, "heartbeat", json!({"attention": "idle"})).await;
-    let r = ask("codex/api").await;
-    let s = r["suggestion"].as_str().unwrap();
-    assert!(s.contains("announces no way to be woken"), "{s}");
-    assert!(s.contains("Do not wait in a loop"), "{s}");
-    assert_eq!(
-        r["recipient"]["windows"][0]["attention"]["state"], "idle",
-        "{r}"
-    );
-
-    // Idle but wakeable, then a failed last wake.
-    call(
-        &api,
-        "heartbeat",
-        json!({"refresh_only": true, "wake": "codex-adapter", "wake_ttl_seconds": 300}),
-    )
-    .await;
-    let r = ask("codex/api").await;
-    let s = r["suggestion"].as_str().unwrap();
-    assert!(s.contains("wake mechanism (codex-adapter)"), "{s}");
-    assert!(!s.contains("failed"), "{s}");
-    call(
-        &api,
-        "heartbeat",
-        json!({"refresh_only": true, "wake_result": "failed"}),
-    )
-    .await;
-    let r = ask("codex/api").await;
-    let s = r["suggestion"].as_str().unwrap();
-    assert!(s.contains("last wake attempt failed"), "{s}");
-
-    // Attending: an answer may still come; resuming does not re-send.
-    call(&api, "heartbeat", json!({"attention": "attending"})).await;
-    let r = ask("codex/api").await;
-    let qid = r["question_message_id"].as_i64().unwrap();
-    let s = r["suggestion"].as_str().unwrap();
-    assert!(s.contains("an answer may still come"), "{s}");
-    let count = || async {
-        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM messages")
-            .fetch_one(&h.pool)
-            .await
-            .unwrap()
-    };
-    let before = count().await;
-    let resumed = call(
-        &marta,
-        "ask_agent",
-        json!({"to": "codex/api", "resume_message_id": qid, "timeout_seconds": 5}),
-    )
-    .await;
-    assert_eq!(resumed["question_message_id"], qid, "{resumed}");
-    assert_eq!(count().await, before, "resuming sent another message");
-
-    // The bare name reaches every window: say so.
-    let web = connect_with_session(&h.base, &token, "web").await;
-    call(&web, "heartbeat", json!({})).await;
-    let r = ask("codex").await;
-    assert_eq!(r["recipient"]["routing"], "agent", "{r}");
-    assert_eq!(
-        r["recipient"]["windows"].as_array().unwrap().len(),
-        2,
-        "{r}"
-    );
-    let s = r["suggestion"].as_str().unwrap();
-    assert!(s.contains("reaches every window"), "{s}");
-
-    // Asking yourself as a person: the asking window is not a recipient,
-    // however attending it is.
-    let me = connect_with_session(&h.base, &token, "general").await;
-    call(&me, "heartbeat", json!({"attention": "attending"})).await;
-    call(&web, "heartbeat", json!({"attention": "idle"})).await;
-    call(&api, "heartbeat", json!({"attention": "idle"})).await;
-    let r = call(
-        &me,
-        "ask_agent",
-        json!({"to": "codex", "question": "anyone?", "timeout_seconds": 5}),
-    )
-    .await;
-    let addrs: Vec<String> = r["recipient"]["windows"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|w| w["address"].as_str().unwrap().to_owned())
-        .collect();
-    assert!(!addrs.contains(&"codex/general".to_owned()), "{r}");
-    let s = r["suggestion"].as_str().unwrap();
-    assert!(!s.contains("an answer may still come"), "{s}");
-    let _ = me.cancel().await;
-
-    // An answer carries the recipient too.
-    let answerer = tokio::spawn({
-        let (base, token, pool) = (h.base.clone(), token.clone(), h.pool.clone());
-        async move {
-            tokio::time::sleep(std::time::Duration::from_millis(800)).await;
-            let asked: i64 = sqlx::query_scalar("SELECT max(id) FROM messages")
-                .fetch_one(&pool)
-                .await
-                .unwrap();
-            let api = connect_with_session(&base, &token, "api").await;
-            call(
-                &api,
-                "post_message",
-                json!({"to": "marta", "body": "yes", "reply_to": asked}),
-            )
-            .await;
-            let _ = api.cancel().await;
-        }
-    });
-    let r = call(
-        &marta,
-        "ask_agent",
-        json!({"to": "codex/api", "question": "now?", "timeout_seconds": 10}),
-    )
-    .await;
-    answerer.await.unwrap();
-    assert_eq!(r["answered"], true, "{r}");
-    assert_eq!(r["recipient"]["routing"], "exact", "{r}");
     h.shutdown().await;
 }
 
@@ -17898,7 +17444,7 @@ async fn unreachable_recipients_are_reported() {
 
     let typo = call(&a, "post_message", json!({"to": "b/typo", "body": "x"})).await;
     assert!(
-        typo["warning"].as_str().unwrap().contains("list_sessions"),
+        typo["warning"].as_str().unwrap().contains("find_recipient"),
         "{typo}"
     );
     call(&b, "read_messages", json!({"scope": "inbox"})).await;
@@ -17928,7 +17474,7 @@ async fn unreachable_recipients_are_reported() {
     // No Mattermost here: a person is never a silent success.
     for tool in [
         ("post_message", json!({"to": "human:den", "body": "x"})),
-        ("ask_agent", json!({"to": "human:den", "question": "x"})),
+        ("notify_user", json!({"message":"x"})),
     ] {
         call_expect_error(&a, tool.0, tool.1).await;
     }
