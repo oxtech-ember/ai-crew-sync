@@ -12,7 +12,7 @@ Three checks, all offline:
   Codex adapter); add to it whenever a statement is retired, so it cannot
   come back by copy and paste.
 - Every wake mechanism the code announces (`attention.wake` labels) is named
-  in the skill, both READMEs and the host acceptance document, so a reader of
+  in the skill, both client guides and the host acceptance document, so a reader of
   any of them can recognise what `list_sessions` shows.
 """
 import glob, json, os, re, sys
@@ -45,8 +45,8 @@ GUIDANCE = (
 
 NAMES_WAKE = [
     "plugin/skills/ai-crew-sync/SKILL.md",
-    "README.md",
-    "README.es.md",
+    "docs/guide/clients.md",
+    "docs/guide/es/clients.md",
     "docs/acceptance/host-integration.md",
 ]
 

@@ -75,7 +75,7 @@ The database stores digests and the parent token ID. It does not store the origi
 
 ## Chat labels
 
-A single grant can serve several conversations. [Session selection](../README.md#sessions-one-agent-several-windows)
+A single grant can serve several conversations. [Session selection](guide/clients.md#sessions-one-agent-several-windows)
 uses each tool call's metadata or an explicit label. It does not depend on the
 lifetime of an access token. A metadata label separates work inside an agent,
 without proving a registered window identity.
