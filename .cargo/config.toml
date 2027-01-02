@@ -1,0 +1,5 @@
+# The integration tests mostly wait: for leases, long polls and proxies. Run
+# more of them than there are cores. Each opens up to eight connections, so
+# this also stays inside the default limit of Postgres.
+[env]
+RUST_TEST_THREADS = "8"

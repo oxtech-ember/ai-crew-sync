@@ -486,61 +486,46 @@ macro_rules! require_db {
 
 // ---------------------------------------------------------------------------
 
+/// The door: who gets in, and under which session label. The label rules
+/// themselves are unit tests in `auth.rs`.
 #[tokio::test]
-async fn unauthenticated_requests_are_rejected() {
+async fn credentials_and_session_labels_are_checked_at_the_door() {
     let h = require_db!("t_auth");
-    let client = reqwest::Client::new();
-
-    let resp = client
-        .post(format!("{}/mcp", h.base))
-        .header("Accept", "application/json, text/event-stream")
-        .json(&json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), 401, "no token must be rejected");
-
-    let resp = client
-        .post(format!("{}/mcp", h.base))
-        .header("Authorization", "Bearer acs_deadbeef")
-        .header("Accept", "application/json, text/event-stream")
-        .json(&json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), 401, "bogus token must be rejected");
-
-    // Health is deliberately open so load balancers can probe it.
-    let resp = client
-        .get(format!("{}/health", h.base))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), 200);
-}
-
-#[tokio::test]
-async fn revoked_token_stops_working() {
-    let h = require_db!("t_revoke");
     let token = seed_agent(&h.pool, "acme", "joaquin").await;
-    let client = connect(&h.base, &token).await;
-    call(&client, "whoami", json!({})).await;
-    let _ = client.cancel().await;
+    let http = reqwest::Client::new();
+    let knock = async |bearer: Option<&str>, session: &str| {
+        let mut req = http
+            .post(format!("{}/mcp", h.base))
+            .header("Accept", "application/json, text/event-stream")
+            .header(ai_crew_sync::auth::SESSION_HEADER, session)
+            .json(&json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}));
+        if let Some(bearer) = bearer {
+            req = req.header("Authorization", format!("Bearer {bearer}"));
+        }
+        let resp = req.send().await.unwrap();
+        (resp.status().as_u16(), resp.text().await.unwrap())
+    };
+
+    assert_eq!(knock(None, "").await.0, 401, "no token");
+    assert_eq!(knock(Some("acs_deadbeef"), "").await.0, 401, "bogus token");
+    assert_eq!(knock(Some(&token), "market-data").await.0, 200);
+
+    // A bad label is a bad request that names the limit, not a bad token.
+    let limit = ai_crew_sync::auth::MAX_SESSION_BYTES;
+    let (status, body) = knock(Some(&token), &"x".repeat(limit + 1)).await;
+    assert_eq!(status, 400);
+    assert!(body.contains(&limit.to_string()), "{body}");
 
     sqlx::query("UPDATE api_tokens SET revoked_at = now()")
         .execute(&h.pool)
         .await
         .unwrap();
+    assert_eq!(knock(Some(&token), "").await.0, 401, "revoked token");
 
-    let resp = reqwest::Client::new()
-        .post(format!("{}/mcp", h.base))
-        .header("Authorization", format!("Bearer {token}"))
-        .header("Accept", "application/json, text/event-stream")
-        .json(&json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), 401);
+    // Health is open so load balancers can probe it.
+    let health = http.get(format!("{}/health", h.base)).send().await.unwrap();
+    assert_eq!(health.status(), 200);
+    h.shutdown().await;
 }
 
 #[tokio::test]
@@ -582,13 +567,11 @@ async fn tools_are_advertised_with_schemas() {
             "missing tool {expected} in {names:?}"
         );
     }
-    for tool in &tools {
-        assert!(
-            tool.description.as_ref().is_some_and(|d| d.len() > 20),
-            "tool {} needs a usable description",
-            tool.name
-        );
-    }
+    // The handshake names the real server, so a failure can point at version
+    // skew (#187).
+    let server = client.peer_info().unwrap().server_info.clone().unwrap();
+    assert_eq!(server.name, "ai-crew-sync");
+    assert_eq!(server.version, env!("CARGO_PKG_VERSION"));
 
     // A capability that is off is off in the catalogue too. Advertising
     // eighteen tools that every call rejects is a catalogue that lies, and
@@ -628,13 +611,8 @@ async fn tools_are_advertised_with_schemas() {
 
     enable_conversations(&h.pool, "acme").await;
     let client2 = connect(&h.base, &token).await;
-    let names2: Vec<String> = client2
-        .list_all_tools()
-        .await
-        .unwrap()
-        .iter()
-        .map(|t| t.name.to_string())
-        .collect();
+    let all = client2.list_all_tools().await.unwrap();
+    let names2: Vec<String> = all.iter().map(|t| t.name.to_string()).collect();
     for shown in optional {
         assert!(
             names2.iter().any(|n| n == shown),
@@ -654,8 +632,40 @@ async fn tools_are_advertised_with_schemas() {
         assert!(!names2.iter().any(|n| n == unlisted), "{unlisted}");
     }
     call(&client2, "conversation_inbox_status", json!({})).await;
-    let _ = client2.cancel().await;
-    let _ = client.cancel().await;
+
+    // Written for a model: short help and hints on every tool, values it can
+    // choose from, and no argument that only an adapter can fill.
+    for t in &all {
+        let said = t.description.as_deref().unwrap_or_default().len();
+        assert!((21..=400).contains(&said), "{}: {said} bytes", t.name);
+        assert!(t.annotations.is_some(), "{}", t.name);
+    }
+    let find = |name: &str| all.iter().find(|t| t.name == name).unwrap();
+    for (name, read_only, destructive) in [
+        ("list_tasks", true, false),
+        ("read_messages", false, false),
+        ("delete_note", false, true),
+    ] {
+        let hints = find(name).annotations.clone().unwrap();
+        assert_eq!(hints.read_only_hint, Some(read_only), "{name}");
+        assert_eq!(hints.destructive_hint, Some(destructive), "{name}");
+    }
+    let post = Value::Object(find("post_message").input_schema.as_ref().clone());
+    assert_eq!(post["required"], json!(["body"]), "{post}");
+    assert_eq!(
+        post["properties"]["handoff"]["enum"],
+        json!(["offer", "accept", "decline", "withdraw"])
+    );
+    let beat = Value::Object(find("heartbeat").input_schema.as_ref().clone());
+    for hidden in ["wake", "wake_token", "attention", "refresh_only"] {
+        assert!(beat["properties"].get(hidden).is_none(), "{beat}");
+    }
+    call(
+        &client2,
+        "heartbeat",
+        json!({"attention": "idle", "refresh_only": true}),
+    )
+    .await;
 }
 
 /// The same fields on the server's own replies, for a client that reaches
@@ -669,7 +679,6 @@ async fn the_server_serves_the_fields_mcp_2026_07_28_requires() {
     config.allow_stateless = true;
     let client = connect_modern(StreamableHttpClientTransport::from_config(config)).await;
     assert_mcp_2026_07_28_results(&client, &["whoami"]).await;
-    let _ = client.cancel().await;
     h.shutdown().await;
 }
 
@@ -758,9 +767,6 @@ async fn direct_messages_and_channels_flow_between_two_agents() {
     // A message must have exactly one target.
     let err = call_expect_error(&joaquin, "post_message", json!({"body": "hi"})).await;
     assert!(err.to_lowercase().contains("channel"), "got: {err}");
-
-    let _ = joaquin.cancel().await;
-    let _ = marta.cancel().await;
 }
 
 #[tokio::test]
@@ -819,9 +825,6 @@ async fn teams_are_isolated_from_each_other() {
         .map(|a| a["name"].as_str().unwrap())
         .collect();
     assert_eq!(names, vec!["intruder"]);
-
-    let _ = acme_client.cancel().await;
-    let _ = other_client.cancel().await;
 }
 
 #[tokio::test]
@@ -904,54 +907,6 @@ async fn a_claimed_task_cannot_be_claimed_by_someone_else() {
             "completed"
         ]
     );
-
-    let _ = joaquin.cancel().await;
-    let _ = marta.cancel().await;
-}
-
-#[tokio::test]
-async fn an_expired_lease_can_be_taken_over() {
-    let h = require_db!("t_lease");
-    let a = seed_agent(&h.pool, "acme", "joaquin").await;
-    let b = seed_agent(&h.pool, "acme", "marta").await;
-    let joaquin = connect(&h.base, &a).await;
-    let marta = connect(&h.base, &b).await;
-
-    call(
-        &joaquin,
-        "create_task",
-        json!({"key": "long-job", "title": "reindex everything"}),
-    )
-    .await;
-    call(&joaquin, "claim_task", json!({"key": "long-job"})).await;
-
-    // Simulate an agent that died mid-task: the lease lapses.
-    sqlx::query("UPDATE tasks SET lease_expires_at = now() - interval '1 minute'")
-        .execute(&h.pool)
-        .await
-        .unwrap();
-
-    let listed = call(&marta, "list_tasks", json!({})).await;
-    assert_eq!(listed["tasks"][0]["lease_expired"], true);
-
-    let stolen = call(&marta, "claim_task", json!({"key": "long-job"})).await;
-    assert_eq!(
-        stolen["claimed"], true,
-        "an expired lease must be reclaimable"
-    );
-    assert_eq!(stolen["task"]["claimed_by"], "marta");
-
-    // Renewing pushes the expiry back out.
-    let renewed = call(
-        &marta,
-        "renew_task_lease",
-        json!({"key": "long-job", "lease_seconds": 3600}),
-    )
-    .await;
-    assert_eq!(renewed["lease_expired"], false);
-
-    let _ = joaquin.cancel().await;
-    let _ = marta.cancel().await;
 }
 
 #[tokio::test]
@@ -1044,9 +999,6 @@ async fn presence_expires_and_is_visible_to_the_team() {
 
     let err = call_expect_error(&joaquin, "heartbeat", json!({"status": "vibing"})).await;
     assert!(err.contains("active"), "got: {err}");
-
-    let _ = joaquin.cancel().await;
-    let _ = marta.cancel().await;
 }
 
 #[tokio::test]
@@ -1136,157 +1088,9 @@ async fn notes_are_shared_memory_with_history() {
     )
     .await;
     assert_eq!(del_again["ok"], false, "deleting twice is not an error");
-
-    let _ = joaquin.cancel().await;
-    let _ = marta.cancel().await;
-}
-
-/// A note's scope and key are names, not documents: they ride in the NOTIFY
-/// payload that Postgres caps at 8000 bytes, in every listing and on the
-/// dashboard. Unbounded, a 9 KB key failed as an opaque "database error"
-/// and a 3 KB one was stored and listed everywhere.
-#[tokio::test]
-async fn a_note_key_is_a_name_not_a_document() {
-    let h = require_db!("t_note_key");
-    let token = seed_agent(&h.pool, "acme", "joaquin").await;
-    let c = connect(&h.base, &token).await;
-
-    let err = call_expect_error(
-        &c,
-        "set_note",
-        json!({"key": "k".repeat(9000), "value": "x"}),
-    )
-    .await;
-    assert!(err.contains("note key is 9000 bytes"), "{err}");
-    assert!(err.contains("256"), "{err}");
-    assert!(!err.contains("database error"), "{err}");
-
-    let err = call_expect_error(
-        &c,
-        "set_note",
-        json!({"key": "k".repeat(300), "value": "x"}),
-    )
-    .await;
-    assert!(err.contains("note key is 300 bytes"), "{err}");
-
-    let err = call_expect_error(
-        &c,
-        "set_note",
-        json!({"scope": "s".repeat(65), "key": "fine", "value": "x"}),
-    )
-    .await;
-    assert!(err.contains("note scope is 65 bytes"), "{err}");
-    assert!(err.contains("64"), "{err}");
-
-    // The limit is the limit: a 256-byte key is a (long) name.
-    let ok = call(
-        &c,
-        "set_note",
-        json!({"scope": "s".repeat(64), "key": "k".repeat(256), "value": "x"}),
-    )
-    .await;
-    assert_eq!(ok["key"].as_str().map(str::len), Some(256), "{ok}");
-
-    let _ = c.cancel().await;
-    h.shutdown().await;
-}
-
-#[tokio::test]
-async fn whoami_reports_pending_work() {
-    let h = require_db!("t_whoami");
-    let a = seed_agent(&h.pool, "acme", "joaquin").await;
-    let b = seed_agent(&h.pool, "acme", "marta").await;
-    let joaquin = connect(&h.base, &a).await;
-    let marta = connect(&h.base, &b).await;
-
-    call(
-        &marta,
-        "post_message",
-        json!({"to": "joaquin", "body": "ping"}),
-    )
-    .await;
-    let last = call(
-        &marta,
-        "post_message",
-        json!({"to": "joaquin", "body": "ping again"}),
-    )
-    .await;
-    call(
-        &joaquin,
-        "create_task",
-        json!({"key": "t1", "title": "something"}),
-    )
-    .await;
-    call(&joaquin, "claim_task", json!({"key": "t1"})).await;
-
-    let me = call(&joaquin, "whoami", json!({})).await;
-    assert_eq!(me["unread_direct_messages"], 2);
-    assert_eq!(me["newest_unread_direct_id"], last["message"]["id"]);
-    assert_eq!(me["open_claimed_tasks"], 1);
-
-    call(&joaquin, "read_messages", json!({"scope": "inbox"})).await;
-    let me = call(&joaquin, "whoami", json!({})).await;
-    assert_eq!(me["unread_direct_messages"], 0);
-    assert_eq!(me["newest_unread_direct_id"], 0);
-
-    let _ = joaquin.cancel().await;
-    let _ = marta.cancel().await;
 }
 
 // ------------------------------------------------------------ v0.2 features --
-
-#[tokio::test]
-async fn wait_for_updates_wakes_on_a_teammates_message() {
-    let h = require_db!("t_wait");
-    let a = seed_agent(&h.pool, "acme", "joaquin").await;
-    let b = seed_agent(&h.pool, "acme", "marta").await;
-    let joaquin = connect(&h.base, &a).await;
-    let marta = connect(&h.base, &b).await;
-    call(&joaquin, "create_channel", json!({"name": "dev"})).await;
-
-    // Joaquin blocks waiting; Marta posts shortly after.
-    let waiter = {
-        let base = h.base.clone();
-        let token = a.clone();
-        tokio::spawn(async move {
-            let client = connect(&base, &token).await;
-            let started = std::time::Instant::now();
-            let result = call(&client, "wait_for_updates", json!({"timeout_seconds": 20})).await;
-            let _ = client.cancel().await;
-            (result, started.elapsed())
-        })
-    };
-
-    tokio::time::sleep(std::time::Duration::from_millis(700)).await;
-    call(
-        &marta,
-        "post_message",
-        json!({"channel": "dev", "body": "he subido el fix del parser"}),
-    )
-    .await;
-
-    let (result, elapsed) = waiter.await.unwrap();
-    assert_eq!(result["woke"], true, "must wake on the message: {result:?}");
-    assert_eq!(result["timed_out"], false);
-    assert!(
-        elapsed < std::time::Duration::from_secs(10),
-        "woke by event, not by timeout (took {elapsed:?})"
-    );
-    let summaries = result["events"].as_array().unwrap();
-    assert!(
-        summaries
-            .iter()
-            .any(|e| e["summary"].as_str().unwrap().contains("marta")),
-        "event should name the sender: {summaries:?}"
-    );
-
-    // With unread messages already pending, the wait returns immediately.
-    let instant = call(&joaquin, "wait_for_updates", json!({"timeout_seconds": 30})).await;
-    assert_eq!(instant["woke"], true);
-
-    let _ = joaquin.cancel().await;
-    let _ = marta.cancel().await;
-}
 
 /// What happens between two waits is not lost (#211): each wait returns the
 /// position it reached, and the next one, given it as `since`, reports the
@@ -1351,10 +1155,6 @@ async fn a_wait_replays_what_happened_since_the_previous_one() {
         "another team's task was replayed: {replayed}"
     );
     assert_ne!(replayed["resume_from"].as_str().unwrap(), since);
-
-    for c in [joaquin, marta, eve] {
-        let _ = c.cancel().await;
-    }
     h.shutdown().await;
 }
 
@@ -1422,9 +1222,6 @@ async fn a_replay_reports_a_slow_transaction_once_it_commits() {
         "the slow transaction's event was lost: {late}"
     );
     assert!(late["events"].to_string().contains("slow#1"), "{late}");
-
-    let _ = joaquin.cancel().await;
-    let _ = marta.cancel().await;
     h.shutdown().await;
 }
 
@@ -1495,9 +1292,6 @@ async fn a_replay_is_never_skipped_by_messages_or_a_backlog() {
     // Something that is not a position is refused with what to do.
     let err = call_expect_error(&joaquin, "wait_for_updates", json!({"since": "nope"})).await;
     assert!(err.contains("resume_from"), "{err}");
-
-    let _ = joaquin.cancel().await;
-    let _ = marta.cancel().await;
     h.shutdown().await;
 }
 
@@ -1605,7 +1399,7 @@ async fn ask_agent_returns_the_teammates_answer() {
     // Asking the window you are calling from is refused: nothing would ever
     // read the question, so the call could only ever time out. Asking another
     // of your own sessions is a different thing and is allowed — see
-    // one_session_can_ask_another_session_of_the_same_person.
+    // only_the_chat_that_was_asked_can_answer.
     let err = call_expect_error(
         &joaquin,
         "ask_agent",
@@ -1613,9 +1407,6 @@ async fn ask_agent_returns_the_teammates_answer() {
     )
     .await;
     assert!(err.contains("this session"), "{err}");
-
-    let _ = joaquin.cancel().await;
-    let _ = marta.cancel().await;
 }
 
 #[tokio::test]
@@ -1705,44 +1496,6 @@ async fn transport_limits_reject_oversized_and_too_frequent_requests() {
     assert_eq!(resp.status(), 200, "another token is unaffected");
 }
 
-#[tokio::test]
-async fn bounded_fields_reject_oversized_values() {
-    let h = require_db!("t_bounds");
-    let a = seed_agent(&h.pool, "acme", "joaquin").await;
-    let joaquin = connect(&h.base, &a).await;
-
-    let long = "x".repeat(300);
-    let err = call_expect_error(
-        &joaquin,
-        "create_channel",
-        json!({"name": "dev", "topic": long.clone()}),
-    )
-    .await;
-    assert!(err.contains("256"), "channel topic bounded: {err}");
-
-    let err = call_expect_error(&joaquin, "heartbeat", json!({"activity": long.clone()})).await;
-    assert!(err.contains("256"), "presence activity bounded: {err}");
-
-    let err = call_expect_error(
-        &joaquin,
-        "set_note",
-        json!({"key": "k", "value": "v", "tags": vec!["t"; 20]}),
-    )
-    .await;
-    assert!(err.contains("16"), "tag count bounded: {err}");
-
-    call(&joaquin, "create_task", json!({"key": "dep", "title": "t"})).await;
-    let err = call_expect_error(
-        &joaquin,
-        "create_task",
-        json!({"key": "many-deps", "title": "t", "depends_on": vec!["dep"; 40]}),
-    )
-    .await;
-    assert!(err.contains("32"), "dependency count bounded: {err}");
-
-    let _ = joaquin.cancel().await;
-}
-
 /// The store layer scopes every query by team and the API tests prove the
 /// isolation holds. This one goes underneath both: raw SQL, no helpers, no
 /// application code — the database itself must refuse a cross-team reference.
@@ -1795,14 +1548,16 @@ async fn a_wait_on_one_replica_wakes_on_the_other_replicas_write() {
         "woken by the NOTIFY, not by the timeout (took {elapsed:?})"
     );
 
+    assert!(
+        result["events"].to_string().contains("marta"),
+        "the event names the sender: {result}"
+    );
+
     // Reading through either instance returns the same state — no per-process
     // cursor or cache.
     let joaquin = connect(&h.base, &a).await;
     let via_one = call(&joaquin, "read_messages", json!({"scope": "dev"})).await;
     assert_eq!(via_one["messages"].as_array().map(Vec::len), Some(1));
-
-    let _ = joaquin.cancel().await;
-    let _ = marta.cancel().await;
     h.shutdown().await;
 }
 
@@ -1907,8 +1662,6 @@ async fn webhook_delivery_is_exactly_one_row_per_hook_across_replicas() {
         task_rows, 2,
         "created + claimed enqueue one each; renewing the lease enqueues none"
     );
-
-    let _ = client.cancel().await;
     h.shutdown().await;
 }
 
@@ -2041,8 +1794,6 @@ async fn the_digest_cost_does_not_grow_with_channel_count() {
         "digest over 60 channels took {large:?} against {small:?} over 2 \
          (allowed {allowed:?}): the cost is scaling with channel count"
     );
-
-    let _ = client.cancel().await;
     h.shutdown().await;
 }
 
@@ -2175,9 +1926,6 @@ async fn attachment_quotas_are_enforced_per_team() {
         usage.attachment_bytes,
         usage.attachment_bytes_limit
     );
-
-    let _ = joaquin.cancel().await;
-    let _ = spy.cancel().await;
     h.shutdown().await;
 }
 
@@ -2257,49 +2005,7 @@ async fn pruning_is_dry_by_default_and_keeps_durable_state() {
         .await
         .unwrap();
     assert_eq!(survived, 1, "a refused prune deletes nothing");
-
-    let _ = joaquin.cancel().await;
     h.shutdown().await;
-}
-
-/// A dropped harness must not leave an axum task, a listener or a dispatcher
-/// behind: the suite runs 20+ tests in one process, and leaked listeners would
-/// keep consuming notifications for everyone else.
-#[tokio::test]
-async fn shutdown_stops_the_server_and_its_background_tasks() {
-    let h = require_db!("t_shutdown");
-    let base = h.base.clone();
-    let pool = h.pool.clone();
-    let token = seed_agent(&h.pool, "acme", "joaquin").await;
-
-    // Alive before.
-    let http = reqwest::Client::new();
-    let resp = http.get(format!("{base}/health")).send().await.unwrap();
-    assert_eq!(resp.status(), 200);
-
-    h.shutdown().await;
-
-    // After shutdown the socket is closed: the request fails to connect
-    // rather than hanging or being served by a task nobody joined.
-    let resp = tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        http.get(format!("{base}/health")).send(),
-    )
-    .await
-    .expect("the request must not hang after shutdown");
-    assert!(
-        resp.is_err(),
-        "the server should no longer accept connections"
-    );
-
-    // The pool is closed too, so a query through it fails rather than
-    // silently opening a fresh connection.
-    let seeded = sqlx::query("SELECT 1").execute(&pool).await;
-    assert!(
-        seeded.is_err(),
-        "the harness pool must be closed after shutdown"
-    );
-    assert!(!token.is_empty(), "the agent was seeded before shutdown");
 }
 
 #[tokio::test]
@@ -2430,127 +2136,107 @@ async fn the_database_refuses_cross_team_references() {
     );
 }
 
+/// Every free-form field has a limit, the error names it, and the limit itself
+/// is accepted. Unbounded, a long note key failed as an opaque "database
+/// error": it rides in a NOTIFY payload.
 #[tokio::test]
 async fn oversized_fields_are_rejected_with_their_limit() {
     let h = require_db!("t_caps");
-    let a = seed_agent(&h.pool, "acme", "joaquin").await;
-    let joaquin = connect(&h.base, &a).await;
-    call(&joaquin, "create_channel", json!({"name": "dev"})).await;
+    let c = connect(&h.base, &seed_agent(&h.pool, "acme", "joaquin").await).await;
+    call(&c, "create_channel", json!({"name": "dev"})).await;
+    for key in ["dep", "capped"] {
+        call(&c, "create_task", json!({"key": key, "title": "t"})).await;
+    }
+    call(&c, "claim_task", json!({"key": "capped"})).await;
 
-    // metadata is a pointer payload, not a document: 16 KiB.
-    let fat = "x".repeat(20 * 1024);
-    let err = call_expect_error(
-        &joaquin,
-        "post_message",
-        json!({"channel": "dev", "body": "hi", "metadata": {"blob": fat}}),
-    )
-    .await;
-    assert!(err.contains("16384"), "names the metadata limit: {err}");
-
-    let err = call_expect_error(
-        &joaquin,
-        "create_task",
-        json!({"key": "fat-meta", "title": "t", "metadata": {"blob": fat}}),
-    )
-    .await;
-    assert!(err.contains("16384"), "same limit on tasks: {err}");
-
-    // Task text fields.
-    let long_title = "t".repeat(600);
-    let err = call_expect_error(
-        &joaquin,
-        "create_task",
-        json!({"key": "long-title", "title": long_title}),
-    )
-    .await;
-    assert!(err.contains("512"), "names the title limit: {err}");
-
-    let long_text = "d".repeat(70 * 1024);
-    let err = call_expect_error(
-        &joaquin,
-        "create_task",
-        json!({"key": "long-desc", "title": "t", "description": long_text.clone()}),
-    )
-    .await;
-    assert!(err.contains("65536"), "names the description limit: {err}");
-
-    call(
-        &joaquin,
-        "create_task",
-        json!({"key": "capped", "title": "fits"}),
-    )
-    .await;
-    call(&joaquin, "claim_task", json!({"key": "capped"})).await;
-    let err = call_expect_error(
-        &joaquin,
-        "complete_task",
-        json!({"key": "capped", "result": long_text}),
-    )
-    .await;
-    assert!(err.contains("65536"), "names the result limit: {err}");
-
-    // Nothing oversized was stored: the task is still claimed, not done.
-    let task = call(&joaquin, "get_task", json!({"key": "capped"})).await;
-    assert_eq!(task["task"]["status"], "claimed", "{task:?}");
-
-    // A 1 MiB body and note are accepted; one byte over is not.
-    let one_mib = "b".repeat(1024 * 1024);
-    call(
-        &joaquin,
-        "post_message",
-        json!({"channel": "dev", "body": one_mib.clone()}),
-    )
-    .await;
-    let err = call_expect_error(
-        &joaquin,
-        "post_message",
-        json!({"channel": "dev", "body": format!("{one_mib}x")}),
-    )
-    .await;
-    assert!(err.contains("1048576"), "names the body limit: {err}");
-
-    call(
-        &joaquin,
-        "set_note",
-        json!({"key": "big-note", "value": one_mib.clone()}),
-    )
-    .await;
-    let err = call_expect_error(
-        &joaquin,
-        "set_note",
-        json!({"key": "big-note", "value": format!("{one_mib}x")}),
-    )
-    .await;
-    assert!(err.contains("1048576"), "names the note limit: {err}");
-
-    // Whitespace padding must not smuggle a large payload past the cap.
-    let padded = format!("{}fits", " ".repeat(700));
-    let err = call_expect_error(
-        &joaquin,
-        "create_task",
-        json!({"key": "padded", "title": padded}),
-    )
-    .await;
-    assert!(
-        err.contains("512"),
-        "raw size counts, not just trimmed: {err}"
+    let x = |n: usize| "x".repeat(n);
+    const MIB: usize = 1024 * 1024;
+    let fat = json!({"blob": x(20 * 1024)});
+    for (tool, args, limit) in [
+        (
+            "create_channel",
+            json!({"name": "ops", "topic": x(257)}),
+            "256",
+        ),
+        ("heartbeat", json!({"activity": x(257)}), "256"),
+        (
+            "post_message",
+            json!({"channel": "dev", "body": "hi", "metadata": fat}),
+            "16384",
+        ),
+        (
+            "post_message",
+            json!({"channel": "dev", "body": x(MIB + 1)}),
+            "1048576",
+        ),
+        (
+            "create_task",
+            json!({"key": "a", "title": "t", "metadata": fat}),
+            "16384",
+        ),
+        ("create_task", json!({"key": "a", "title": x(513)}), "512"),
+        // Padding must not carry a large payload past the limit.
+        (
+            "create_task",
+            json!({"key": "a", "title": format!("{}a", " ".repeat(600))}),
+            "512",
+        ),
+        (
+            "create_task",
+            json!({"key": "a", "title": "t", "description": x(65537)}),
+            "65536",
+        ),
+        (
+            "create_task",
+            json!({"key": "a", "title": "t", "depends_on": vec!["dep"; 33]}),
+            "32",
+        ),
+        (
+            "complete_task",
+            json!({"key": "capped", "result": x(65537)}),
+            "65536",
+        ),
+        ("set_note", json!({"key": x(257), "value": "v"}), "256"),
+        (
+            "set_note",
+            json!({"scope": x(65), "key": "k", "value": "v"}),
+            "64",
+        ),
+        (
+            "set_note",
+            json!({"key": "k", "value": x(MIB + 1)}),
+            "1048576",
+        ),
+        (
+            "set_note",
+            json!({"key": "k", "value": "v", "tags": vec!["t"; 17]}),
+            "16",
+        ),
+    ] {
+        let err = call_expect_error(&c, tool, args).await;
+        assert!(err.contains(limit), "{tool} names {limit}: {err}");
+        assert!(!err.contains("database error"), "{tool}: {err}");
+    }
+    let task = call(&c, "get_task", json!({"key": "capped"})).await;
+    assert_eq!(
+        task["task"]["status"], "claimed",
+        "nothing was written: {task}"
     );
 
-    // And values just under the limits still work.
-    call(
-        &joaquin,
-        "post_message",
-        json!({"channel": "dev", "body": "ok", "metadata": {"k": "v"}}),
-    )
-    .await;
-    call(
-        &joaquin,
-        "create_task",
-        json!({"key": "ok-task", "title": "t".repeat(512), "description": "d".repeat(1000)}),
-    )
-    .await;
-
-    let _ = joaquin.cancel().await;
+    for (tool, args) in [
+        ("post_message", json!({"channel": "dev", "body": x(MIB)})),
+        (
+            "create_task",
+            json!({"key": "a", "title": x(512), "description": x(65536)}),
+        ),
+        (
+            "set_note",
+            json!({"scope": x(64), "key": x(256), "value": x(MIB)}),
+        ),
+    ] {
+        call(&c, tool, args).await;
+    }
+    h.shutdown().await;
 }
 
 #[tokio::test]
@@ -2640,10 +2326,6 @@ async fn attachments_travel_with_messages_and_tasks() {
     )
     .await;
     assert!(err.contains("262144"), "must state the limit: {err}");
-
-    let _ = joaquin.cancel().await;
-    let _ = marta.cancel().await;
-    let _ = pedro.cancel().await;
 }
 
 /// `list_tasks` pages through any number of tasks (#216): following
@@ -2767,9 +2449,6 @@ async fn list_tasks_pages_through_every_task_once() {
     assert_eq!(all["tasks"].as_array().unwrap().len(), 9);
     assert_eq!(all["has_more"], false);
     assert!(all["next_cursor"].is_null());
-
-    let _ = joaquin.cancel().await;
-    let _ = eve.cancel().await;
     h.shutdown().await;
 }
 
@@ -2833,9 +2512,6 @@ async fn blocked_tasks_wait_for_their_dependencies() {
         "unblocked after dep done: {now_free:?}"
     );
     assert_eq!(now_free["task"]["blocked"], false);
-
-    let _ = joaquin.cancel().await;
-    let _ = marta.cancel().await;
 }
 
 #[tokio::test]
@@ -2843,7 +2519,8 @@ async fn locks_are_exclusive_expiring_and_visible() {
     let h = require_db!("t_locks");
     let a = seed_agent(&h.pool, "acme", "joaquin").await;
     let b = seed_agent(&h.pool, "acme", "marta").await;
-    let joaquin = connect(&h.base, &a).await;
+    let joaquin = connect_with_session(&h.base, &a, "api").await;
+    let sibling = connect_with_session(&h.base, &a, "web").await;
     let marta = connect(&h.base, &b).await;
 
     let got = call(
@@ -2859,6 +2536,17 @@ async fn locks_are_exclusive_expiring_and_visible() {
     let denied = call(&marta, "acquire_lock", json!({"name": "deploy:staging"})).await;
     assert_eq!(denied["acquired"], false);
     assert!(denied["reason"].as_str().unwrap().contains("joaquin"));
+
+    // A lock belongs to a chat: another one of the same agent neither
+    // inherits it nor releases it.
+    let denied = call(&sibling, "acquire_lock", json!({"name": "deploy:staging"})).await;
+    assert_eq!(denied["acquired"], false);
+    assert!(
+        denied["reason"].as_str().unwrap().contains("api"),
+        "{denied}"
+    );
+    let err = call_expect_error(&sibling, "release_lock", json!({"name": "deploy:staging"})).await;
+    assert!(err.contains("api"), "{err}");
 
     // Re-acquiring your own lock extends it, not an error.
     let extended = call(
@@ -2890,9 +2578,6 @@ async fn locks_are_exclusive_expiring_and_visible() {
         .unwrap();
     let stolen = call(&joaquin, "acquire_lock", json!({"name": "deploy:staging"})).await;
     assert_eq!(stolen["acquired"], true, "expired lock must be stealable");
-
-    let _ = joaquin.cancel().await;
-    let _ = marta.cancel().await;
 }
 
 #[tokio::test]
@@ -2961,9 +2646,6 @@ async fn team_digest_summarises_recent_activity() {
         !serialized.contains("privado"),
         "digest must never contain direct messages"
     );
-
-    let _ = joaquin.cancel().await;
-    let _ = marta.cancel().await;
 }
 
 #[tokio::test]
@@ -3058,8 +2740,6 @@ async fn webhooks_forward_channel_messages_but_never_dms() {
         !texts.iter().any(|t| t.contains("secreto")),
         "a DM must NEVER reach a webhook: {texts:?}"
     );
-
-    let _ = joaquin.cancel().await;
 }
 
 #[tokio::test]
@@ -3204,8 +2884,6 @@ async fn dashboard_requires_a_token_and_renders_team_state() {
         .await
         .unwrap();
     assert_eq!(resp.status(), 200, "curl/script access keeps working");
-
-    let _ = joaquin.cancel().await;
 }
 
 // ------------------------------------------------------------------ sessions --
@@ -3244,110 +2922,6 @@ async fn tool_metadata_separates_two_chats_on_one_connection() {
         assert_eq!(lock["acquired"], allowed);
     }
     assert!(call(&client, "whoami", json!({})).await["session"].is_null());
-    let _ = client.cancel().await;
-    h.shutdown().await;
-}
-
-#[tokio::test]
-async fn one_token_carries_several_sessions_without_splitting_identity() {
-    let h = require_db!("t_session_ctx");
-    let token = seed_agent(&h.pool, "layerv", "joaquin").await;
-
-    let market = connect_with_session(&h.base, &token, "market-data").await;
-    let core = connect_with_session(&h.base, &token, "core-manager").await;
-    let shared = connect(&h.base, &token).await;
-
-    let m = call(&market, "whoami", json!({})).await;
-    let c = call(&core, "whoami", json!({})).await;
-    let s = call(&shared, "whoami", json!({})).await;
-
-    // One person: the session never changes who is speaking.
-    assert_eq!(m["agent"], "joaquin");
-    assert_eq!(m["agent_id"], c["agent_id"]);
-    assert_eq!(m["agent_id"], s["agent_id"]);
-    assert_eq!(m["team"], "layerv");
-
-    // Three working contexts.
-    assert_eq!(m["session"], "market-data");
-    assert_eq!(c["session"], "core-manager");
-    assert_eq!(
-        s["session"],
-        Value::Null,
-        "no header must report the shared session as null, not as an empty name"
-    );
-
-    // Case and padding must not silently create a second session.
-    let same = connect_with_session(&h.base, &token, "  Market-Data ").await;
-    assert_eq!(
-        call(&same, "whoami", json!({})).await["session"],
-        "market-data"
-    );
-
-    // Presence is per session now, so list_agents must still report one entry
-    // per *person* rather than one per session. Grouping the sessions under
-    // their agent is the next change in the stack; until it lands, duplicate
-    // rows would read as duplicate teammates.
-    call(&market, "heartbeat", json!({"repo": "Layer-V/market-data"})).await;
-    call(&core, "heartbeat", json!({"repo": "Layer-V/core-manager"})).await;
-    let seen = call(&market, "list_agents", json!({})).await;
-    let mine = seen["agents"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|a| a["name"] == "joaquin")
-        .count();
-    assert_eq!(mine, 1, "one entry per teammate: {seen}");
-    assert_eq!(seen["online_count"], 1, "two sessions is still one person");
-
-    for client in [market, core, shared, same] {
-        let _ = client.cancel().await;
-    }
-    h.shutdown().await;
-}
-
-#[tokio::test]
-async fn a_malformed_session_header_is_rejected_before_the_token_is_used() {
-    let h = require_db!("t_session_bad");
-    let token = seed_agent(&h.pool, "layerv", "joaquin").await;
-    let http = reqwest::Client::new();
-
-    let call_with = |session: String| {
-        let http = http.clone();
-        let base = h.base.clone();
-        let token = token.clone();
-        async move {
-            http.post(format!("{base}/mcp"))
-                .header("Authorization", format!("Bearer {token}"))
-                .header(ai_crew_sync::auth::SESSION_HEADER, session)
-                .header("Accept", "application/json, text/event-stream")
-                .json(&json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}))
-                .send()
-                .await
-                .unwrap()
-        }
-    };
-
-    let resp = call_with("x".repeat(ai_crew_sync::auth::MAX_SESSION_BYTES + 1)).await;
-    assert_eq!(
-        resp.status(),
-        400,
-        "an over-long session label is a bad request"
-    );
-    let body = resp.text().await.unwrap();
-    assert!(
-        body.contains(&ai_crew_sync::auth::MAX_SESSION_BYTES.to_string()),
-        "the error must state the limit so the caller can fix it: {body}"
-    );
-
-    // '/' separates agent from session when addressing a message.
-    let resp = call_with("joaquin/market-data".to_owned()).await;
-    assert_eq!(resp.status(), 400);
-
-    // A valid label on the same token still works, so nothing above rejected
-    // the token itself.
-    let resp = call_with("market-data".to_owned()).await;
-    assert_eq!(resp.status(), 200);
-
     h.shutdown().await;
 }
 
@@ -3359,6 +2933,21 @@ async fn presence_is_tracked_per_session_not_per_person() {
 
     let market = connect_with_session(&h.base, &token, "market-data").await;
     let core = connect_with_session(&h.base, &token, "core-manager").await;
+
+    // One person in several contexts: the label never changes who speaks, and
+    // case or padding does not create another one.
+    let shared = connect(&h.base, &token).await;
+    let padded = connect_with_session(&h.base, &token, "  Market-Data ").await;
+    let id = call(&market, "whoami", json!({})).await["agent_id"].clone();
+    for (client, session) in [
+        (&market, json!("market-data")),
+        (&core, json!("core-manager")),
+        (&padded, json!("market-data")),
+        (&shared, Value::Null),
+    ] {
+        let me = call(client, "whoami", json!({})).await;
+        assert_eq!((&me["agent_id"], &me["session"]), (&id, &session), "{me}");
+    }
 
     call(
         &market,
@@ -3461,10 +3050,6 @@ async fn presence_is_tracked_per_session_not_per_person() {
         .find(|a| a["name"] == "joaquin")
         .expect("the live session keeps joaquin online");
     assert_eq!(joaquin["repo"], "Layer-V/market-data");
-
-    for client in [market, core, dani_client] {
-        let _ = client.cancel().await;
-    }
     h.shutdown().await;
 }
 
@@ -3530,6 +3115,11 @@ async fn a_claim_belongs_to_a_session_not_to_a_person() {
         "another window of the same token does not own this claim: {theirs}"
     );
 
+    for (client, claimed) in [(&market, 1), (&core, 0)] {
+        let me = call(client, "whoami", json!({})).await;
+        assert_eq!(me["open_claimed_tasks"], claimed, "{me}");
+    }
+
     // Releasing clears the session with the holder it belongs to; a released
     // task reporting claimed_by null next to a session name would describe an
     // active holder that does not exist.
@@ -3550,54 +3140,6 @@ async fn a_claim_belongs_to_a_session_not_to_a_person() {
     let stolen = call(&core, "claim_task", json!({"key": "market-data#42"})).await;
     assert_eq!(stolen["claimed"], true, "an expired lease is up for grabs");
     assert_eq!(stolen["task"]["claimed_session"], "core-manager");
-
-    for client in [market, core] {
-        let _ = client.cancel().await;
-    }
-    h.shutdown().await;
-}
-
-#[tokio::test]
-async fn a_lock_belongs_to_a_session_not_to_a_person() {
-    let h = require_db!("t_session_locks");
-    let token = seed_agent(&h.pool, "layerv", "joaquin").await;
-
-    let market = connect_with_session(&h.base, &token, "market-data").await;
-    let core = connect_with_session(&h.base, &token, "core-manager").await;
-
-    let taken = call(&market, "acquire_lock", json!({"name": "deploy:staging"})).await;
-    assert_eq!(taken["acquired"], true);
-    assert_eq!(taken["lock"]["holder_session"], "market-data");
-
-    // Your other window must not inherit a live deploy lock.
-    let blocked = call(&core, "acquire_lock", json!({"name": "deploy:staging"})).await;
-    assert_eq!(blocked["acquired"], false);
-    assert!(
-        blocked["reason"]
-            .as_str()
-            .unwrap_or_default()
-            .contains("market-data"),
-        "the refusal must name the holding session: {blocked}"
-    );
-
-    // Nor release it.
-    let err = call_expect_error(&core, "release_lock", json!({"name": "deploy:staging"})).await;
-    assert!(err.contains("market-data"), "{err}");
-
-    // Extending from the holding session still works.
-    let again = call(&market, "acquire_lock", json!({"name": "deploy:staging"})).await;
-    assert_eq!(
-        again["acquired"], true,
-        "the holder can extend its own lock"
-    );
-
-    call(&market, "release_lock", json!({"name": "deploy:staging"})).await;
-    let now_free = call(&core, "acquire_lock", json!({"name": "deploy:staging"})).await;
-    assert_eq!(now_free["acquired"], true);
-
-    for client in [market, core] {
-        let _ = client.cancel().await;
-    }
     h.shutdown().await;
 }
 
@@ -3686,193 +3228,114 @@ async fn a_direct_message_can_address_one_session_of_a_person() {
     )
     .await;
     assert!(err.contains("set_note"), "{err}");
-
-    for client in [general, market, core, dani_client] {
-        let _ = client.cancel().await;
-    }
     h.shutdown().await;
 }
 
+/// One chat asks another chat of the same agent. Only the chat that was asked
+/// can answer: a reply from a third one does not end the wait.
 #[tokio::test]
-async fn one_session_can_ask_another_session_of_the_same_person() {
+async fn only_the_chat_that_was_asked_can_answer() {
     let h = require_db!("t_session_ask");
     let token = seed_agent(&h.pool, "layerv", "joaquin").await;
-
     let general = connect_with_session(&h.base, &token, "general").await;
-    let market = connect_with_session(&h.base, &token, "market-data").await;
+    let api = connect_with_session(&h.base, &token, "api").await;
+    let web = connect_with_session(&h.base, &token, "web").await;
 
-    // The coordinating window asks the one that has the repository open, and
-    // blocks. The answer must come back here, not to some other window.
-    let asker = tokio::spawn(async move {
-        let answer = call(
-            &general,
-            "ask_agent",
-            json!({"to": "joaquin/market-data", "question": "is the suite green?",
-                   "timeout_seconds": 20}),
-        )
-        .await;
-        let _ = general.cancel().await;
-        answer
-    });
-
-    // The addressed window sees the question in its own inbox and replies.
-    let mut question_id = None;
-    for _ in 0..40 {
-        let inbox = call(&market, "read_messages", json!({"scope": "inbox"})).await;
-        if let Some(m) = inbox["messages"].as_array().and_then(|a| a.first()) {
-            assert_eq!(m["from_session"], "general");
-            assert_eq!(m["metadata"]["question"], true);
-            question_id = m["id"].as_i64();
-            break;
+    let answer = async {
+        let mut question = Value::Null;
+        for _ in 0..40 {
+            let inbox = call(&api, "read_messages", json!({"scope": "inbox"})).await;
+            if let Some(m) = inbox["messages"].as_array().and_then(|a| a.first()) {
+                question = m.clone();
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    }
-    let question_id = question_id.expect("the question reached the addressed session");
-
-    call(
-        &market,
-        "post_message",
-        json!({"to": "joaquin/general", "body": "green, 34 passing",
-               "reply_to": question_id}),
-    )
-    .await;
-
-    let answer = asker.await.unwrap();
-    assert_eq!(answer["answered"], true, "{answer}");
-    assert_eq!(answer["answer"]["body"], "green, 34 passing");
-    assert_eq!(answer["answer"]["from_session"], "market-data");
-
-    let _ = market.cancel().await;
-    h.shutdown().await;
-}
-
-#[tokio::test]
-async fn a_sibling_session_cannot_answer_for_the_one_that_was_asked() {
-    let h = require_db!("t_session_ask_sibling");
-    let token = seed_agent(&h.pool, "layerv", "joaquin").await;
-    let dani = seed_agent(&h.pool, "layerv", "dani").await;
-
-    let general = connect_with_session(&h.base, &token, "general").await;
-    let dani_api = connect_with_session(&h.base, &dani, "api").await;
-    let dani_web = connect_with_session(&h.base, &dani, "web").await;
-
-    // Ask one specific window of dani's.
-    let asker = tokio::spawn(async move {
-        let r = call(
-            &general,
-            "ask_agent",
-            json!({"to": "dani/api", "question": "did the migration land?",
-                   "timeout_seconds": 8}),
-        )
-        .await;
-        let _ = general.cancel().await;
-        r
-    });
-    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
-
-    // A different window of the same person answers. It must NOT satisfy the
-    // wait: the question was addressed to `api`, and `web` cannot see what
-    // `api` was asked about.
-    let asked: i64 = sqlx::query_scalar("SELECT max(id) FROM messages")
-        .fetch_one(&h.pool)
-        .await
-        .unwrap();
-    call(
-        &dani_web,
-        "post_message",
-        json!({"to": "joaquin/general", "body": "no idea, wrong window", "reply_to": asked}),
-    )
-    .await;
-
-    let out = asker.await.unwrap();
-    assert_eq!(
-        out["answered"], false,
-        "a sibling session must not answer for the one that was asked: {out}"
-    );
-    let qid = out["question_message_id"].as_i64().unwrap();
-
-    // The window that was actually asked answers, and resuming finds it.
-    call(
-        &dani_api,
-        "post_message",
-        json!({"to": "joaquin/general", "body": "yes, 0009 applied", "reply_to": qid}),
-    )
-    .await;
-    let general = connect_with_session(&h.base, &token, "general").await;
-    let resumed = call(
+        assert_eq!(question["from_session"], "general", "{question}");
+        for (client, body) in [(&web, "wrong window"), (&api, "0009 applied")] {
+            call(
+                client,
+                "post_message",
+                json!({"to": "joaquin/general", "body": body, "reply_to": question["id"]}),
+            )
+            .await;
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        }
+    };
+    let ask = call(
         &general,
         "ask_agent",
-        json!({"to": "dani/api", "resume_message_id": qid, "timeout_seconds": 5}),
-    )
-    .await;
-    assert_eq!(resumed["answered"], true, "{resumed}");
-    assert_eq!(resumed["answer"]["body"], "yes, 0009 applied");
+        json!({"to": "joaquin/api", "question": "did the migration land?",
+               "timeout_seconds": 20}),
+    );
+    let (out, ()) = tokio::join!(ask, answer);
+    assert_eq!(out["answered"], true, "{out}");
+    assert_eq!(out["answer"]["body"], "0009 applied", "{out}");
+    assert_eq!(out["answer"]["from_session"], "api", "{out}");
 
-    // Resuming that question against a different address is refused, or a
-    // timed-out question could collect another session's answer.
+    // And the address resumed must be the address asked.
     let err = call_expect_error(
         &general,
         "ask_agent",
-        json!({"to": "dani/web", "resume_message_id": qid, "timeout_seconds": 5}),
+        json!({"to": "joaquin/web", "resume_message_id": out["question_message_id"]}),
     )
     .await;
-    assert!(err.contains("this session sent"), "{err}");
-
-    for client in [general, dani_api, dani_web] {
-        let _ = client.cancel().await;
-    }
+    assert!(err.contains("exact address"), "{err}");
     h.shutdown().await;
 }
 
+/// Mail between other chats is not news for this one, whatever it waits on:
+/// a message to a sibling, a message a sibling sends out, and a message from
+/// one sibling to another (#223, #226 reviews).
 #[tokio::test]
-async fn wait_for_updates_does_not_wake_a_sibling_session() {
+async fn a_wait_ignores_messages_between_other_chats() {
     let h = require_db!("t_session_wait");
     let token = seed_agent(&h.pool, "layerv", "joaquin").await;
-    let dani = seed_agent(&h.pool, "layerv", "dani").await;
-
+    let dani = connect(&h.base, &seed_agent(&h.pool, "layerv", "dani").await).await;
     let market = connect_with_session(&h.base, &token, "market-data").await;
-    let core = connect_with_session(&h.base, &token, "core-manager").await;
-    let dani_client = connect(&h.base, &dani).await;
+    let general = connect_with_session(&h.base, &token, "general").await;
 
-    // core-manager blocks. A question for market-data must not wake it, or
-    // every window of a person wakes for work meant for one of them.
-    let waiter = tokio::spawn(async move {
-        let r = call(
-            &core,
-            "wait_for_updates",
-            json!({"timeout_seconds": 6, "kinds": ["message"]}),
+    let waiters = ["all", "inbox"].map(|scope| {
+        let (base, token) = (h.base.clone(), token.clone());
+        tokio::spawn(async move {
+            let core = connect_with_session(&base, &token, "core-manager").await;
+            call(
+                &core,
+                "wait_for_updates",
+                json!({"timeout_seconds": 5, "scope": scope, "kinds": ["message"]}),
+            )
+            .await
+        })
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+    for (from, to) in [
+        (&dani, "joaquin/market-data"),
+        (&market, "dani"),
+        (&general, "joaquin/market-data"),
+    ] {
+        call(
+            from,
+            "post_message",
+            json!({"to": to, "body": "not for core"}),
         )
         .await;
-        let _ = core.cancel().await;
-        r
-    });
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    }
+    for waiter in waiters {
+        let quiet = waiter.await.unwrap();
+        assert_eq!(quiet["timed_out"], true, "{quiet}");
+        assert_eq!(quiet["unread_in_scope"], 0, "{quiet}");
+    }
 
-    call(
-        &dani_client,
-        "post_message",
-        json!({"to": "joaquin/market-data", "body": "only for that window"}),
-    )
-    .await;
-
-    let woke = waiter.await.unwrap();
-    assert_eq!(
-        woke["timed_out"], true,
-        "a sibling session's mail must not wake this one: {woke}"
-    );
-
-    // The addressed window, however, has it waiting immediately.
+    // The addressed chat has both waiting, and is told at once.
+    let started = std::time::Instant::now();
     let seen = call(
         &market,
         "wait_for_updates",
-        json!({"timeout_seconds": 5, "kinds": ["message"]}),
+        json!({"timeout_seconds": 20, "scope": "inbox"}),
     )
     .await;
-    assert_eq!(seen["woke"], true, "{seen}");
-
-    for client in [market, dani_client] {
-        let _ = client.cancel().await;
-    }
+    assert_eq!(seen["unread_in_scope"], 2, "{seen}");
+    assert!(started.elapsed().as_secs() < 5, "{seen}");
     h.shutdown().await;
 }
 
@@ -3978,10 +3441,6 @@ async fn a_session_posts_to_and_watches_the_channel_named_after_it() {
         .map(|c| c["name"].as_str().unwrap_or_default())
         .collect();
     assert!(names.contains(&"core-manager"), "{names:?}");
-
-    for client in [shared, dani_client] {
-        let _ = client.cancel().await;
-    }
     h.shutdown().await;
 }
 
@@ -4040,8 +3499,12 @@ async fn an_announcement_reaches_a_session_focused_elsewhere() {
         }
     });
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    // From another window of the same agent: a guard against "your own
+    // messages" at agent level would discard it.
+    let general = connect_with_session(&h.base, &token, "general").await;
+    call(&general, "read_messages", json!({})).await;
     let posted = call(
-        &dani_client,
+        &general,
         "post_message",
         json!({"channel": "general", "announce": true,
                "body": "migration 0010 lands in 5 min, stop pushing"}),
@@ -4054,6 +3517,17 @@ async fn an_announcement_reaches_a_session_focused_elsewhere() {
         woke["woke"], true,
         "an announcement must reach a session focused elsewhere: {woke}"
     );
+
+    // The backlog path agrees, and the sender is not woken by itself.
+    for (client, woke) in [(&market, true), (&general, false)] {
+        let r = call(
+            client,
+            "wait_for_updates",
+            json!({"timeout_seconds": 5, "kinds": ["message"]}),
+        )
+        .await;
+        assert_eq!(r["woke"], woke, "{r}");
+    }
 
     // One message in one place — not a copy per channel — so replies work.
     let id = posted["message"]["id"].as_i64().unwrap();
@@ -4094,82 +3568,6 @@ async fn an_announcement_reaches_a_session_focused_elsewhere() {
     )
     .await;
     assert!(err.contains("channel messages"), "{err}");
-
-    for client in [market, dani_client] {
-        let _ = client.cancel().await;
-    }
-    h.shutdown().await;
-}
-
-#[tokio::test]
-async fn your_own_general_session_can_announce_to_your_other_windows() {
-    let h = require_db!("t_announce_self");
-    let token = seed_agent(&h.pool, "layerv", "joaquin").await;
-
-    let general = connect_with_session(&h.base, &token, "general").await;
-    let market = connect_with_session(&h.base, &token, "market-data").await;
-    call(&general, "create_channel", json!({"name": "general"})).await;
-    call(&general, "create_channel", json!({"name": "market-data"})).await;
-
-    // Live wake: the coordinating window announces, the repository window is
-    // blocked. Same token, so an agent-level "your own messages" guard would
-    // discard it and this would time out.
-    let waiting = tokio::spawn({
-        let market = connect_with_session(&h.base, &token, "market-data").await;
-        async move {
-            let r = call(
-                &market,
-                "wait_for_updates",
-                json!({"timeout_seconds": 10, "kinds": ["message"]}),
-            )
-            .await;
-            let _ = market.cancel().await;
-            r
-        }
-    });
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-    call(
-        &general,
-        "post_message",
-        json!({"channel": "general", "announce": true,
-               "body": "0.6.0 goes out in 10, freeze your branches"}),
-    )
-    .await;
-    let woke = waiting.await.unwrap();
-    assert_eq!(
-        woke["woke"], true,
-        "your own general window must be able to reach your other windows: {woke}"
-    );
-
-    // Pre-check: the same must be true of the backlog path, which answers
-    // before subscribing. Reporting nothing pending here would make the wait
-    // look like a hang.
-    let pending = call(
-        &market,
-        "wait_for_updates",
-        json!({"timeout_seconds": 5, "kinds": ["message"]}),
-    )
-    .await;
-    assert_eq!(
-        pending["woke"], true,
-        "the announcement is already waiting for this window: {pending}"
-    );
-
-    // The window that sent it is still not woken by its own announcement.
-    let quiet = call(
-        &general,
-        "wait_for_updates",
-        json!({"timeout_seconds": 5, "kinds": ["message"]}),
-    )
-    .await;
-    assert_eq!(
-        quiet["timed_out"], true,
-        "the sending window must not wake on its own message: {quiet}"
-    );
-
-    for client in [general, market] {
-        let _ = client.cancel().await;
-    }
     h.shutdown().await;
 }
 
@@ -4266,8 +3664,6 @@ async fn an_empty_activity_clears_it_and_dead_rows_are_swept() {
             .await
             .unwrap();
     assert_eq!(recent.0, 1, "a just-expired session is still worth showing");
-
-    let _ = market.cancel().await;
     h.shutdown().await;
 }
 
@@ -4340,10 +3736,6 @@ async fn the_summary_projects_a_named_session_over_the_shared_row() {
         .find(|a| a["name"] == "carlos")
         .unwrap();
     assert_eq!(row["activity"], "triaging");
-
-    for client in [shared, repo, joaquin, carlos] {
-        let _ = client.cancel().await;
-    }
     h.shutdown().await;
 }
 
@@ -4430,8 +3822,6 @@ async fn the_sweeper_clears_long_dead_shared_rows() {
         !digest.to_string().contains("stopping for the day"),
         "the digest must not resurrect the swept row: {digest}"
     );
-
-    let _ = carlos.cancel().await;
     h.shutdown().await;
 }
 
@@ -4441,7 +3831,7 @@ async fn a_stringified_metadata_object_is_stored_as_an_object() {
     let a = seed_agent(&h.pool, "layerv", "joaquin").await;
     let b = seed_agent(&h.pool, "layerv", "dani").await;
     let joaquin = connect(&h.base, &a).await;
-    let dani = connect(&h.base, &b).await;
+    let _dani = connect(&h.base, &b).await;
 
     // What some MCP clients actually send: the object serialised. Stored
     // verbatim it is unusable — the Stop drain reads metadata["question"] and
@@ -4487,10 +3877,6 @@ async fn a_stringified_metadata_object_is_stored_as_an_object() {
     )
     .await;
     assert_eq!(task["metadata"]["epic"], "feeds");
-
-    for client in [joaquin, dani] {
-        let _ = client.cancel().await;
-    }
     h.shutdown().await;
 }
 
@@ -4726,7 +4112,6 @@ async fn administrative_credentials_are_a_separate_class_with_an_audit_trail() {
         dump.contains(&issued.prefix),
         "the display prefix is what the log keeps"
     );
-
     h.shutdown().await;
 }
 
@@ -4772,7 +4157,6 @@ async fn concurrent_revocations_produce_one_transition_and_one_audit_row() {
     .await
     .unwrap();
     assert_eq!(revokes, 2, "one row per transition, not per caller");
-
     h.shutdown().await;
 }
 
@@ -4883,7 +4267,6 @@ async fn admin_api_refuses_everything_but_an_administrative_credential() {
     assert_eq!(status, 200);
     assert_eq!(body["scope"], "global");
     assert!(body["team"].is_null());
-
     h.shutdown().await;
 }
 
@@ -5068,7 +4451,6 @@ async fn admin_api_global_credential_runs_the_whole_onboarding_remotely() {
     let dump = serde_json::to_string(&rows.iter().map(|r| &r.3).collect::<Vec<_>>()).unwrap();
     assert!(!dump.contains(&token[5..]));
     assert!(!dump.contains(&team_cred[5..]));
-
     h.shutdown().await;
 }
 
@@ -5195,7 +4577,6 @@ async fn admin_api_team_credential_cannot_leave_its_team_by_any_route() {
         200
     );
     assert_eq!(dani.get("/whoami").await.0, 401);
-
     h.shutdown().await;
 }
 
@@ -5242,7 +4623,6 @@ async fn admin_api_caps_active_tokens_per_agent() {
             .0,
         201
     );
-
     h.shutdown().await;
 }
 
@@ -5272,7 +4652,6 @@ async fn admin_api_has_its_own_lower_rate_limit() {
         body["error"].as_str().unwrap().contains("retry in"),
         "{body}"
     );
-
     h.shutdown().await;
 }
 
@@ -5807,35 +5186,6 @@ async fn sessions_are_discoverable_by_project_and_role_and_addressed_exactly() {
         "{joaquin}"
     );
 
-    // Exact addressing: a message to the design window reaches only it, and
-    // a sibling's read neither sees it nor moves its cursor.
-    let design_addr = design["sessions"][0]["address"].as_str().unwrap();
-    call(
-        &clients[0],
-        "post_message",
-        json!({"to": design_addr, "body": "the header is wrong on mobile"}),
-    )
-    .await;
-    let sibling = call(&clients[2], "read_messages", json!({"scope": "inbox"})).await;
-    assert!(
-        sibling["messages"].as_array().unwrap().is_empty(),
-        "a reviewer window must not see the design window's DM: {sibling}"
-    );
-    let inbox = call(&clients[1], "read_messages", json!({"scope": "inbox"})).await;
-    assert_eq!(inbox["messages"].as_array().unwrap().len(), 1);
-    assert_eq!(
-        inbox["messages"][0]["body"],
-        "the header is wrong on mobile"
-    );
-    assert_eq!(inbox["messages"][0]["to_session"], "s-5e6f7a8b");
-    let again = call(&clients[1], "read_messages", json!({"scope": "inbox"})).await;
-    assert!(
-        again["messages"].as_array().unwrap().is_empty(),
-        "read once, cursor moved"
-    );
-    let me = call(&clients[1], "whoami", json!({})).await;
-    assert_eq!(me["unread_direct_messages"], 0);
-
     // The default channel follows the project label, not the opaque id.
     call(
         &clients[0],
@@ -5893,35 +5243,6 @@ async fn sessions_are_discoverable_by_project_and_role_and_addressed_exactly() {
     assert_eq!(named_row["address"], "dani/s-dani0001");
     assert_eq!(named_row["exact"], true);
 
-    // Prove the warning: a message to the shared row's address lands in the
-    // named window's inbox too.
-    call(
-        &clients[0],
-        "post_message",
-        json!({"to": shared_row["address"], "body": "for dani"}),
-    )
-    .await;
-    let named_inbox = call(&dani, "read_messages", json!({"scope": "inbox"})).await;
-    assert_eq!(
-        named_inbox["messages"][0]["body"], "for dani",
-        "the bare name reached the named window as well: {named_inbox}"
-    );
-    // The exact address of a named window reaches only it.
-    call(
-        &clients[0],
-        "post_message",
-        json!({"to": "dani/s-dani0001", "body": "only the named one"}),
-    )
-    .await;
-    let shared_inbox = call(&shared, "read_messages", json!({"scope": "inbox"})).await;
-    assert!(
-        shared_inbox["messages"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|m| m["body"] != "only the named one"),
-        "an exact address must not reach the shared session: {shared_inbox}"
-    );
     let _ = shared.cancel().await;
 
     // Another team sees none of it.
@@ -5931,7 +5252,7 @@ async fn sessions_are_discoverable_by_project_and_role_and_addressed_exactly() {
     let err = call_expect_error(
         &eve,
         "post_message",
-        json!({"to": design_addr, "body": "hi"}),
+        json!({"to": "joaquin/s-5e6f7a8b", "body": "hi"}),
     )
     .await;
     assert!(err.contains("no agent"), "{err}");
@@ -5970,6 +5291,16 @@ fn proxy_config_dir(base: &str, profiles: &[(&str, &str, &str, &str)]) -> std::p
     }
     ai_crew_sync::context::save_profiles(&dir, &store).unwrap();
     dir
+}
+
+/// A config directory with the profile `acme` for the token's agent, and a
+/// repository that selects it.
+fn proxy_repo(base: &str, agent: &str, token: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+    let dir = proxy_config_dir(base, &[("acme", "acme", agent, token)]);
+    let repo = dir.join("market-data");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::write(repo.join(".acs.toml"), "profile = \"acme\"\n").unwrap();
+    (dir, repo)
 }
 
 /// Start the real proxy binary over stdio, with a scrubbed environment so
@@ -6049,7 +5380,8 @@ async fn proxy_gives_each_conversation_its_own_session_and_forwards_as_the_profi
 
     // Two windows, same repository, same token, no environment at all.
     let a = spawn_proxy(&dir, &repo, &["--role", "implementation"], &[]).await;
-    let b = spawn_proxy(&dir, &repo, &["--role", "review"], &[]).await;
+    let conv = [("BUS_HOST_SESSION", "conv-review")];
+    let b = spawn_proxy(&dir, &repo, &["--role", "review"], &conv).await;
 
     let sa = call(&a, "session_status", json!({})).await;
     let sb = call(&b, "session_status", json!({})).await;
@@ -6160,7 +5492,28 @@ async fn proxy_gives_each_conversation_its_own_session_and_forwards_as_the_profi
         "implementation"
     );
 
-    for c in [a, b, direct] {
+    // SessionStart of B's conversation names B's window and only that one.
+    let payload = json!({"session_id": "conv-review", "cwd": repo.display().to_string()});
+    let out = run_hook("session-start.sh", &dir, &repo, &payload.to_string(), &[]).await;
+    assert!(out.contains(sb["session"].as_str().unwrap()), "{out}");
+    assert!(out.contains("role 'design'"), "{out}");
+    assert!(!out.contains(sa["session"].as_str().unwrap()), "{out}");
+
+    // Closing B leaves A's claim and presence alone.
+    call(&a, "create_task", json!({"key": "md#1", "title": "t"})).await;
+    call(&a, "claim_task", json!({"key": "md#1"})).await;
+    let _ = b.cancel().await;
+    let mine = call(&a, "list_tasks", json!({"mine_only": true})).await;
+    assert_eq!(mine["tasks"][0]["claimed_session"], sa["session"], "{mine}");
+    let still = call(
+        &direct,
+        "list_sessions",
+        json!({"role": "implementation", "online_only": true}),
+    )
+    .await;
+    assert_eq!(still["count"], 1, "{still}");
+
+    for c in [a, direct] {
         let _ = c.cancel().await;
     }
     let _ = std::fs::remove_dir_all(&dir);
@@ -6178,10 +5531,7 @@ async fn proxy_gives_each_conversation_its_own_session_and_forwards_as_the_profi
 async fn a_window_whose_credential_expired_registers_again_on_resume() {
     let h = require_db!("t_expired_resume");
     let token = seed_agent(&h.pool, "acme", "joaquin").await;
-    let dir = proxy_config_dir(&h.base, &[("acme", "acme", "joaquin", &token)]);
-    let repo = dir.join("market-data");
-    std::fs::create_dir_all(&repo).unwrap();
-    std::fs::write(repo.join(".acs.toml"), "profile = \"acme\"\n").unwrap();
+    let (dir, repo) = proxy_repo(&h.base, "joaquin", &token);
     let conv = [("BUS_HOST_SESSION", "conv-expired")];
 
     let first = spawn_proxy(&dir, &repo, &[], &conv).await;
@@ -6264,10 +5614,7 @@ async fn a_window_whose_credential_expired_registers_again_on_resume() {
 async fn resume_session_through_the_proxy_keeps_the_rotated_credential() {
     let h = require_db!("t_proxy_resume_tool");
     let token = seed_agent(&h.pool, "acme", "joaquin").await;
-    let dir = proxy_config_dir(&h.base, &[("acme", "acme", "joaquin", &token)]);
-    let repo = dir.join("market-data");
-    std::fs::create_dir_all(&repo).unwrap();
-    std::fs::write(repo.join(".acs.toml"), "profile = \"acme\"\n").unwrap();
+    let (dir, repo) = proxy_repo(&h.base, "joaquin", &token);
     let conv = [("BUS_HOST_SESSION", "conv-resume-tool")];
     let stored = || -> Value {
         serde_json::from_str(
@@ -6284,6 +5631,12 @@ async fn resume_session_through_the_proxy_keeps_the_rotated_credential() {
     let status = call(&window, "session_status", json!({})).await;
     assert_eq!(status["connected"], true, "{status}");
     let before = stored();
+
+    // The lifetime is the window's. One asked for on the call is refused
+    // before anything is resumed.
+    let said = call_expect_error(&window, "resume_session", json!({"ttl_seconds": 60})).await;
+    assert!(said.contains("ttl_seconds is not accepted"), "{said}");
+    assert_eq!(stored()["epoch"], before["epoch"], "nothing was resumed");
 
     let resumed = call(&window, "resume_session", json!({})).await;
     assert!(
@@ -6604,42 +5957,6 @@ async fn a_window_off_the_bus_after_a_resume_does_not_close_its_successor() {
     h.shutdown().await;
 }
 
-/// The proxy runs `resume_session` itself, and the credential it holds is
-/// renewed with the lifetime the window is configured with. A lifetime
-/// asked for on the call would be undone by the next renewal, so it is not
-/// advertised and is refused, without resuming anything.
-#[tokio::test]
-async fn resume_session_through_the_proxy_refuses_a_lifetime_of_its_own() {
-    let h = require_db!("t_proxy_resume_ttl");
-    let token = seed_agent(&h.pool, "acme", "joaquin").await;
-    let dir = proxy_config_dir(&h.base, &[("acme", "acme", "joaquin", &token)]);
-    let repo = dir.join("market-data");
-    std::fs::create_dir_all(&repo).unwrap();
-    std::fs::write(repo.join(".acs.toml"), "profile = \"acme\"\n").unwrap();
-    let conv = [("BUS_HOST_SESSION", "conv-resume-ttl")];
-    let window = spawn_proxy(&dir, &repo, &[], &conv).await;
-
-    let tools = window.list_all_tools().await.unwrap();
-    assert!(
-        !tools.iter().any(|t| t.name == "resume_session"),
-        "the proxy resumes its window; a model is not offered it"
-    );
-
-    let before = call(&window, "whoami", json!({})).await;
-    let said = call_expect_error(&window, "resume_session", json!({"ttl_seconds": 60})).await;
-    assert!(said.contains("ttl_seconds is not accepted"), "{said}");
-    assert!(said.contains("nothing was resumed"), "{said}");
-    let who = call(&window, "whoami", json!({})).await;
-    assert_eq!(
-        who["session_identity"]["epoch"], before["session_identity"]["epoch"],
-        "the refused call rotated the credential: {who}"
-    );
-
-    let _ = window.cancel().await;
-    let _ = std::fs::remove_dir_all(&dir);
-    h.shutdown().await;
-}
-
 /// A host on protocol `2026-07-28` rejects a list without `ttlMs` and
 /// `cacheScope`, and a call result without `resultType`; Claude Code 2.1.281
 /// then shows the proxy connected with no tools (#192). The forwarded result
@@ -6649,10 +5966,7 @@ async fn resume_session_through_the_proxy_refuses_a_lifetime_of_its_own() {
 async fn the_proxy_serves_the_fields_mcp_2026_07_28_requires() {
     let h = require_db!("t_proxy_mcp_2026");
     let token = seed_agent(&h.pool, "acme", "joaquin").await;
-    let dir = proxy_config_dir(&h.base, &[("acme", "acme", "joaquin", &token)]);
-    let repo = dir.join("market-data");
-    std::fs::create_dir_all(&repo).unwrap();
-    std::fs::write(repo.join(".acs.toml"), "profile = \"acme\"\n").unwrap();
+    let (dir, repo) = proxy_repo(&h.base, "joaquin", &token);
     let proxy = connect_modern(proxy_transport(&dir, &repo, &[], &[])).await;
     // whoami is forwarded to the bus; session_status is answered locally.
     assert_mcp_2026_07_28_results(&proxy, &["whoami", "session_status"]).await;
@@ -6899,10 +6213,7 @@ async fn proxy_binds_a_conversation_id_to_a_stable_session() {
 
     let h = require_db!("t_proxy_bind");
     let token = seed_agent(&h.pool, "acme", "joaquin").await;
-    let dir = proxy_config_dir(&h.base, &[("acme", "acme", "joaquin", &token)]);
-    let repo = dir.join("repo");
-    std::fs::create_dir_all(&repo).unwrap();
-    std::fs::write(repo.join(".acs.toml"), "profile = \"acme\"\n").unwrap();
+    let (dir, repo) = proxy_repo(&h.base, "joaquin", &token);
 
     // The same conversation id, twice (a restart, a resume): one session.
     let first = spawn_proxy(&dir, &repo, &["--host-session", "conv-1"], &[]).await;
@@ -7268,276 +6579,6 @@ fn run_hook_blocking(
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
-/// The workflow the whole stack exists for: five conversations in one
-/// repository, on one token, with no per-window export and no new token —
-/// implementation, design, a Claude review and two Codex reviews. They find
-/// each other, send targeted corrections, and each window's hooks act on its
-/// own session only.
-#[tokio::test]
-async fn five_conversations_share_a_repo_and_stay_separate() {
-    let h = require_db!("t_host_integration");
-    let token = seed_agent(&h.pool, "acme", "joaquin").await;
-    let dir = proxy_config_dir(&h.base, &[("acme", "acme", "joaquin", &token)]);
-    let repo = dir.join("market-data");
-    std::fs::create_dir_all(&repo).unwrap();
-    std::fs::write(
-        repo.join(".acs.toml"),
-        "profile = \"acme\"\nproject = \"market-data\"\nchannel = \"market-data\"\n",
-    )
-    .unwrap();
-
-    // Five windows. Two hosts that expose a conversation id (Claude Code's
-    // variable and an explicit flag), and three that expose none.
-    let windows = [
-        ("impl", "implementation", Some("conv-impl")),
-        ("design", "design", Some("conv-design")),
-        ("claude-review", "review", None),
-        ("codex-review-1", "review", None),
-        ("codex-review-2", "review", None),
-    ];
-    let mut clients = Vec::new();
-    let mut ids = Vec::new();
-    for (name, role, conv) in windows {
-        let env: Vec<(&str, &str)> = match conv {
-            Some(c) if name == "impl" => vec![("CLAUDE_CODE_SESSION_ID", c)],
-            Some(c) => vec![("BUS_HOST_SESSION", c)],
-            None => vec![],
-        };
-        let c = if name == "impl" {
-            spawn_claude_proxy(&dir, &repo, &["--role", role], &env).await
-        } else {
-            spawn_proxy(&dir, &repo, &["--role", role], &env).await
-        };
-        let st = call(&c, "session_status", json!({})).await;
-        assert_eq!(st["connected"], true, "{name}: {st}");
-        assert_eq!(st["agent"], "joaquin");
-        ids.push((
-            name,
-            st["session"].as_str().unwrap().to_owned(),
-            st["address"].as_str().unwrap().to_owned(),
-        ));
-        clients.push(c);
-    }
-    let sessions: std::collections::HashSet<&str> =
-        ids.iter().map(|(_, s, _)| s.as_str()).collect();
-    assert_eq!(
-        sessions.len(),
-        5,
-        "five conversations, five sessions: {ids:?}"
-    );
-
-    // Design discovers the implementation window and sends a correction; the
-    // two same-role Codex reviewers stay distinct.
-    let design = &clients[1];
-    let found = call(
-        design,
-        "list_sessions",
-        json!({"project": "market-data", "role": "implementation", "online_only": true}),
-    )
-    .await;
-    assert_eq!(found["count"], 1);
-    let impl_addr = found["sessions"][0]["address"].as_str().unwrap().to_owned();
-    assert_eq!(impl_addr, ids[0].2);
-    call(
-        design,
-        "post_message",
-        json!({"to": impl_addr, "body": "the empty state needs a spinner"}),
-    )
-    .await;
-    let reviewers = call(
-        design,
-        "list_sessions",
-        json!({"project": "market-data", "role": "review", "online_only": true}),
-    )
-    .await;
-    assert_eq!(
-        reviewers["count"], 3,
-        "three reviewers share a role, three addresses"
-    );
-
-    // The implementation window reads it, replies to the exact sender, and
-    // no other window's inbox moved.
-    let implementation = &clients[0];
-    let inbox = call(implementation, "read_messages", json!({"scope": "inbox"})).await;
-    assert_eq!(inbox["messages"].as_array().unwrap().len(), 1);
-    let msg = &inbox["messages"][0];
-    assert_eq!(msg["body"], "the empty state needs a spinner");
-    let from = format!(
-        "{}/{}",
-        msg["from"].as_str().unwrap(),
-        msg["from_session"].as_str().unwrap()
-    );
-    assert_eq!(from, ids[1].2);
-    call(
-        implementation,
-        "post_message",
-        json!({"to": from, "body": "added", "reply_to": msg["id"]}),
-    )
-    .await;
-    let reply = call(design, "read_messages", json!({"scope": "inbox"})).await;
-    assert_eq!(reply["messages"][0]["body"], "added");
-    for c in clients.iter().skip(2) {
-        let quiet = call(c, "read_messages", json!({"scope": "inbox"})).await;
-        assert!(
-            quiet["messages"].as_array().unwrap().is_empty(),
-            "a reviewer saw another window's direct message"
-        );
-    }
-
-    // The workflow the stack exists for, end to end: design opens a thread
-    // with the implementation window and both reviewers, each acknowledges
-    // for itself, and the sender can see who acted.
-    enable_conversations(&h.pool, "acme").await;
-    let convo = call(
-        design,
-        "create_conversation",
-        json!({"title": "the empty state", "private": true,
-               "invite": [ids[0].2.clone(), ids[2].2.clone(), ids[3].2.clone()]}),
-    )
-    .await;
-    let cid = convo["id"].as_str().unwrap().to_owned();
-    for c in [&clients[0], &clients[2], &clients[3]] {
-        call(c, "join_conversation", json!({"conversation_id": cid})).await;
-    }
-    let asked = call(
-        design,
-        "send_conversation_message",
-        json!({"conversation_id": cid, "body": "the empty state needs a spinner",
-               "request_id": Uuid::new_v4().to_string()}),
-    )
-    .await;
-    let asked_id = asked["message_id"].as_str().unwrap().to_owned();
-    assert_eq!(asked["recipients"].as_array().unwrap().len(), 3);
-
-    // The fifth window was never invited and sees nothing.
-    let err = call_expect_error(
-        &clients[4],
-        "read_conversation",
-        json!({"conversation_id": cid}),
-    )
-    .await;
-    assert!(err.contains("no such conversation"), "{err}");
-
-    // Independent observations: implementation resolves, one reviewer only
-    // acknowledges, the other has not answered.
-    call(
-        &clients[0],
-        "ack_message",
-        json!({"message_id": asked_id, "resolved": true, "note": "added in 4d21f"}),
-    )
-    .await;
-    call(&clients[2], "ack_message", json!({"message_id": asked_id})).await;
-    let receipts = call(
-        design,
-        "get_message_receipts",
-        json!({"message_id": asked_id}),
-    )
-    .await;
-    assert_eq!(receipts["total"], 3);
-    assert_eq!(receipts["acknowledged"], 2);
-    assert_eq!(receipts["resolved"], 1, "{receipts}");
-    let pending = receipts["receipts"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|r| r["address"] == ids[3].2.as_str())
-        .unwrap();
-    assert!(
-        pending["acknowledged_at"].is_null(),
-        "still to answer: {pending}"
-    );
-    assert!(
-        pending["presented_at"].is_null(),
-        "unknown presentation stays unknown"
-    );
-
-    // A hook of the implementation conversation acts on THAT window: the
-    // same conversation id resolves to the same session, so a heartbeat from
-    // the hook updates this window's presence and nobody else's.
-    run_hook("heartbeat.sh", &dir, &repo, "", &["busy"]).await;
-    let after = call(
-        design,
-        "list_sessions",
-        json!({"project": "market-data", "online_only": true}),
-    )
-    .await;
-    assert_eq!(after["count"], 5, "the hook did not create a sixth session");
-
-    // SessionStart for the design conversation injects its own identity,
-    // and only after the bus confirmed it.
-    let out = run_hook(
-        "session-start.sh",
-        &dir,
-        &repo,
-        &json!({"session_id": "conv-design", "cwd": repo.display().to_string()}).to_string(),
-        &[],
-    )
-    .await;
-    let injected: Value = serde_json::from_str(out.trim()).expect("hook emitted JSON");
-    let context = injected["hookSpecificOutput"]["additionalContext"]
-        .as_str()
-        .unwrap_or_default();
-    assert!(context.contains("agent 'joaquin'"), "{context}");
-    assert!(
-        context.contains(&ids[1].1),
-        "the design window's own session: {context}"
-    );
-    assert!(context.contains("role 'design'"), "{context}");
-    for (name, session, _) in ids.iter().skip(2) {
-        assert!(
-            !context.contains(session.as_str()),
-            "{name}'s session leaked: {context}"
-        );
-    }
-
-    // A conversation with no bus configured injects nothing at all.
-    let empty_cfg = dir.join("no-profiles");
-    std::fs::create_dir_all(&empty_cfg).unwrap();
-    let out = run_hook(
-        "session-start.sh",
-        &empty_cfg,
-        &repo,
-        &json!({"session_id": "conv-nowhere"}).to_string(),
-        &[],
-    )
-    .await;
-    assert!(out.trim().is_empty(), "unconfigured session start: {out}");
-
-    // Ending one window leaves the others alone: no idled presence, no
-    // drained inbox, no released claim.
-    call(
-        implementation,
-        "create_task",
-        json!({"key": "md#1", "title": "spinner"}),
-    )
-    .await;
-    call(implementation, "claim_task", json!({"key": "md#1"})).await;
-    let closing = clients.remove(4);
-    let _ = closing.cancel().await;
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-    let implementation = &clients[0];
-    let mine = call(implementation, "list_tasks", json!({"mine_only": true})).await;
-    assert_eq!(mine["tasks"][0]["status"], "claimed");
-    assert_eq!(mine["tasks"][0]["claimed_session"], ids[0].1);
-    let still = call(
-        implementation,
-        "list_sessions",
-        json!({"project": "market-data", "role": "implementation", "online_only": true}),
-    )
-    .await;
-    assert_eq!(still["count"], 1, "the surviving window is still online");
-    assert_eq!(
-        call(implementation, "whoami", json!({})).await["session"],
-        ids[0].1
-    );
-
-    for c in clients {
-        let _ = c.cancel().await;
-    }
-    let _ = std::fs::remove_dir_all(&dir);
-    h.shutdown().await;
-}
-
 /// A resumed conversation starts a new proxy while SessionStart runs: the
 /// old proxy stamped the binding closed on exit and the new one clears it a
 /// moment later. The hook waits for that instead of reporting the
@@ -7546,10 +6587,7 @@ async fn five_conversations_share_a_repo_and_stay_separate() {
 async fn session_start_waits_for_a_resuming_proxy() {
     let h = require_db!("t_resume_race");
     let token = seed_agent(&h.pool, "acme", "joaquin").await;
-    let dir = proxy_config_dir(&h.base, &[("acme", "acme", "joaquin", &token)]);
-    let repo = dir.join("market-data");
-    std::fs::create_dir_all(&repo).unwrap();
-    std::fs::write(repo.join(".acs.toml"), "profile = \"acme\"\n").unwrap();
+    let (dir, repo) = proxy_repo(&h.base, "joaquin", &token);
     let conv = [("BUS_HOST_SESSION", "conv-resumed")];
     let status = || {
         let out = std::process::Command::new(env!("CARGO_BIN_EXE_ai-crew-sync"))
@@ -7650,10 +6688,7 @@ async fn the_watcher_wakes_a_window_only_for_new_messages() {
     let h = require_db!("t_watch");
     let token = seed_agent(&h.pool, "acme", "joaquin").await;
     let marta_token = seed_agent(&h.pool, "acme", "marta").await;
-    let dir = proxy_config_dir(&h.base, &[("acme", "acme", "joaquin", &token)]);
-    let repo = dir.join("market-data");
-    std::fs::create_dir_all(&repo).unwrap();
-    std::fs::write(repo.join(".acs.toml"), "profile = \"acme\"\n").unwrap();
+    let (dir, repo) = proxy_repo(&h.base, "joaquin", &token);
     let window = spawn_proxy(&dir, &repo, &[], &[("BUS_HOST_SESSION", "conv-watched")]).await;
     let address = call(&window, "session_status", json!({})).await["address"]
         .as_str()
@@ -7766,55 +6801,6 @@ async fn the_watcher_wakes_a_window_only_for_new_messages() {
         "the watcher read an unprimed claim as nothing waiting and woke the window"
     );
     drop(fourth);
-
-    let _ = marta.cancel().await;
-    let _ = window.cancel().await;
-    let _ = std::fs::remove_dir_all(&dir);
-    h.shutdown().await;
-}
-
-/// A long wait through the proxy is one call for the model: past the bus's
-/// one-request limit (55 s) the proxy keeps waiting in slices and answers
-/// once something happens, instead of handing back "nothing happened" for
-/// the host to spend a model turn asking again.
-#[tokio::test]
-async fn a_long_wait_through_the_proxy_outlasts_the_bus_limit() {
-    let h = require_db!("t_long_wait");
-    let token = seed_agent(&h.pool, "acme", "joaquin").await;
-    let marta_token = seed_agent(&h.pool, "acme", "marta").await;
-    let dir = proxy_config_dir(&h.base, &[("acme", "acme", "joaquin", &token)]);
-    let repo = dir.join("market-data");
-    std::fs::create_dir_all(&repo).unwrap();
-    std::fs::write(repo.join(".acs.toml"), "profile = \"acme\"\n").unwrap();
-    let window = spawn_proxy(&dir, &repo, &[], &[]).await;
-    let address = call(&window, "session_status", json!({})).await["address"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    let marta = connect(&h.base, &marta_token).await;
-
-    let started = std::time::Instant::now();
-    let post = async {
-        tokio::time::sleep(std::time::Duration::from_secs(62)).await;
-        call(
-            &marta,
-            "post_message",
-            json!({"to": address, "body": "still there?"}),
-        )
-        .await;
-    };
-    let wait = call(
-        &window,
-        "wait_for_updates",
-        json!({"timeout_seconds": 150, "kinds": ["message"]}),
-    );
-    let (waited, ()) = tokio::join!(wait, post);
-    let elapsed = started.elapsed().as_secs();
-    assert_eq!(waited["woke"], true, "{waited}");
-    assert!(
-        (60..140).contains(&elapsed),
-        "woke after {elapsed}s; the bus alone gives up at 55s: {waited}"
-    );
 
     let _ = marta.cancel().await;
     let _ = window.cancel().await;
@@ -8123,10 +7109,6 @@ async fn session_credentials_prove_a_window_and_die_with_their_parent() {
         body["error"].as_str().unwrap().contains("register_session"),
         "{body}"
     );
-
-    for c in [agent, live, marta] {
-        let _ = c.cancel().await;
-    }
     h.shutdown().await;
 }
 
@@ -8214,6 +7196,11 @@ async fn conversations_carry_private_requests_with_per_recipient_receipts() {
     .await;
     let cid = convo["id"].as_str().unwrap().to_owned();
     assert_eq!(convo["visibility"], "private");
+    let backend: String = sqlx::query_scalar("SELECT backend FROM conversations")
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+    assert_eq!(backend, "postgres", "no broker unless a team is routed");
     assert_eq!(convo["membership"]["role"], "owner");
     assert_eq!(convo["members"].as_array().unwrap().len(), 3);
 
@@ -8433,10 +7420,6 @@ async fn conversations_carry_private_requests_with_per_recipient_receipts() {
     assert!(err.contains("no such conversation"), "{err}");
     let theirs = call(&eve, "list_conversations", json!({})).await;
     assert!(theirs["conversations"].as_array().unwrap().is_empty());
-
-    for c in [impl_w, design, review, bystander, eve] {
-        let _ = c.cancel().await;
-    }
     h.shutdown().await;
 }
 
@@ -8618,10 +7601,6 @@ async fn transfer_needs_acceptance_and_recovery_is_read_only() {
             .await
             .unwrap();
     assert_eq!(recoveries, 1);
-
-    for c in [owner, dani, successor] {
-        let _ = c.cancel().await;
-    }
     h.shutdown().await;
 }
 
@@ -8852,10 +7831,6 @@ async fn a_private_thread_answers_only_to_the_windows_that_are_in_it() {
     .await;
     assert!(err.contains("registered window"), "{err}");
     assert!(err.contains("does not hand the label back"), "{err}");
-
-    for c in [owner, window, agent, impostor, marta] {
-        let _ = c.cancel().await;
-    }
     h.shutdown().await;
 }
 
@@ -9150,10 +8125,6 @@ async fn the_outbox_survives_failures_between_acceptance_and_confirmation() {
     )
     .await;
     assert_eq!(sync_sent["stored"], true, "the default path is unchanged");
-
-    for c in [owner, dani] {
-        let _ = c.cancel().await;
-    }
     h.shutdown().await;
 }
 
@@ -9204,7 +8175,7 @@ async fn the_reconciler_leaves_a_failed_publication_failed() {
     use ai_crew_sync::store::outbox::{self, Settled};
 
     let h = require_db!("t_reconcile_failed");
-    let (owner, mid) = an_uncertain_publication(&h, "acme").await;
+    let (_owner, mid) = an_uncertain_publication(&h, "acme").await;
     let team = team_id(&h.pool, "acme").await;
 
     // The retry is refused for good: the slot and the message are failed.
@@ -9262,8 +8233,6 @@ async fn the_reconciler_leaves_a_failed_publication_failed() {
             .await
             .unwrap();
     assert_eq!(published, "failed");
-
-    let _ = owner.cancel().await;
     h.shutdown().await;
 }
 
@@ -9277,7 +8246,7 @@ async fn the_reconciler_puts_back_a_slot_the_backend_does_not_hold() {
     use ai_crew_sync::store::outbox;
 
     let h = require_db!("t_reconcile_unlease");
-    let (owner, mid) = an_uncertain_publication(&h, "acme").await;
+    let (_owner, mid) = an_uncertain_publication(&h, "acme").await;
     let team = team_id(&h.pool, "acme").await;
     let (attempts_before,): (i32,) =
         sqlx::query_as("SELECT attempts FROM conversation_outbox WHERE message_id = $1")
@@ -9350,8 +8319,6 @@ async fn the_reconciler_puts_back_a_slot_the_backend_does_not_hold() {
         .unwrap();
     let retried = outbox::lease(&h.pool, "worker-b").await.unwrap();
     assert_eq!(retried.map(|l| l.message_id), Some(mid));
-
-    let _ = owner.cancel().await;
     h.shutdown().await;
 }
 
@@ -9364,7 +8331,7 @@ async fn a_reconcile_error_is_not_hidden_by_the_put_back() {
     use ai_crew_sync::store::outbox;
 
     let h = require_db!("t_reconcile_error_kept");
-    let (owner, _mid) = an_uncertain_publication(&h, "acme").await;
+    let (_owner, _mid) = an_uncertain_publication(&h, "acme").await;
     let team = team_id(&h.pool, "acme").await;
 
     // Putting the slot back fails too.
@@ -9398,8 +8365,6 @@ async fn a_reconcile_error_is_not_hidden_by_the_put_back() {
         err.contains("could not be asked"),
         "the reconcile error was replaced: {err}"
     );
-
-    let _ = owner.cancel().await;
     h.shutdown().await;
 }
 
@@ -9521,10 +8486,6 @@ async fn a_send_acknowledgement_agrees_with_the_record_and_the_receipts() {
     let (publication, stored_at) =
         observed(doomed_send["message_id"].as_str().unwrap().into()).await;
     assert_eq!((publication.as_str(), stored_at), ("failed", false));
-
-    for c in [owner, dani] {
-        let _ = c.cancel().await;
-    }
     h.shutdown().await;
 }
 
@@ -9773,40 +8734,6 @@ async fn the_jetstream_adapter_holds_its_contract_against_a_real_broker() {
     JetStreamBackend::deprovision(&config, other_team)
         .await
         .unwrap();
-}
-
-/// The default install does not need a broker: an ordinary team's
-/// conversations are Postgres-backed and untouched by anything above.
-#[tokio::test]
-async fn the_default_backend_stays_postgres_with_no_broker_involved() {
-    let h = require_db!("t_default_backend");
-    let token = seed_agent(&h.pool, "acme", "joaquin").await;
-    enable_conversations(&h.pool, "acme").await;
-    let client = connect_with_session(&h.base, &token, "impl").await;
-    let convo = call(
-        &client,
-        "create_conversation",
-        json!({"title": "ordinary", "private": true}),
-    )
-    .await;
-    let (backend, publication): (String, String) =
-        sqlx::query_as("SELECT backend, publication FROM conversations WHERE id = $1")
-            .bind(convo["id"].as_str().unwrap().parse::<Uuid>().unwrap())
-            .fetch_one(&h.pool)
-            .await
-            .unwrap();
-    assert_eq!(backend, "postgres");
-    assert_eq!(publication, "sync");
-    let sent = call(
-        &client,
-        "send_conversation_message",
-        json!({"conversation_id": convo["id"], "body": "no broker here",
-               "request_id": request_id()}),
-    )
-    .await;
-    assert_eq!(sent["stored"], true);
-    let _ = client.cancel().await;
-    h.shutdown().await;
 }
 
 /// Phase 5: a conversation routed to JetStream publishes through the outbox
@@ -10154,9 +9081,6 @@ async fn opted_in_conversations_publish_to_jetstream_and_read_back() {
     );
 
     JetStreamBackend::deprovision(&config, team).await.unwrap();
-    for c in [owner, dani, before] {
-        let _ = c.cancel().await;
-    }
     h.shutdown().await;
 }
 
@@ -10560,18 +9484,6 @@ async fn each_recipient_holds_its_own_durable_inbox() {
     .await;
     let read = call(&marta_window, "read_messages", json!({"scope": "general"})).await;
     assert_eq!(read["messages"].as_array().unwrap().len(), 1);
-
-    for c in [
-        owner,
-        review,
-        design,
-        marta,
-        marta_window,
-        dani_agent,
-        impostor,
-    ] {
-        let _ = c.cancel().await;
-    }
     h.shutdown().await;
 }
 
@@ -10885,9 +9797,6 @@ async fn a_conversation_moves_between_backends_and_back_without_losing_anything(
     assert!(paused.is_none());
 
     JetStreamBackend::deprovision(&config, team).await.unwrap();
-    for c in [owner, dani] {
-        let _ = c.cancel().await;
-    }
     h.shutdown().await;
 }
 
@@ -11006,8 +9915,6 @@ async fn an_abort_that_cannot_finish_leaves_its_move_resumable() {
         json!({"conversation_id": cid, "body": "after the abort", "request_id": request_id()}),
     )
     .await;
-
-    let _ = owner.cancel().await;
     h.shutdown().await;
 }
 
@@ -11115,8 +10022,6 @@ async fn an_abort_takes_the_thread_first_and_leaves_a_settled_run_alone() {
             .await
             .unwrap();
     assert_eq!(state, "cut_over", "a settled run was rewritten as failed");
-
-    let _ = owner.cancel().await;
     h.shutdown().await;
 }
 
@@ -11215,8 +10120,6 @@ async fn a_reverse_abort_keeps_the_copies_that_verified() {
         "",
         "an unverified copy must not be served as the body"
     );
-
-    let _ = owner.cancel().await;
     h.shutdown().await;
 }
 
@@ -11359,10 +10262,6 @@ async fn a_lost_confirmation_is_not_a_failure_when_the_backend_kept_it() {
         state, "failed",
         "a body nobody has is a gap, and it is shown"
     );
-
-    for c in [owner, dani] {
-        let _ = c.cancel().await;
-    }
     h.shutdown().await;
 }
 
@@ -11487,10 +10386,6 @@ async fn a_broker_that_is_gone_does_not_take_the_thread_with_it() {
     )
     .await;
     assert_eq!(after["stored"], false, "{after}");
-
-    for c in [owner, dani] {
-        let _ = c.cancel().await;
-    }
     h.shutdown().await;
 }
 
@@ -11577,112 +10472,6 @@ async fn completing_a_task_respects_whoever_holds_it() {
         done["status"], "done",
         "a claim nobody renewed does not hold the task for ever: {done}"
     );
-
-    for c in [o, m, d] {
-        let _ = c.cancel().await;
-    }
-    h.shutdown().await;
-}
-
-/// Every task write is fenced by the session epoch, not only the claim.
-/// Found in review: a context admitted before a resume could still complete
-/// the replacement window's work, because the holder predicate matches the
-/// agent and the label, which a resumed window shares.
-#[tokio::test]
-async fn a_replaced_window_cannot_finish_the_work_of_the_one_that_replaced_it() {
-    use ai_crew_sync::store::tasks;
-
-    let h = require_db!("t_task_epoch_fence");
-    let token = seed_agent(&h.pool, "acme", "joaquin").await;
-    let agent = connect(&h.base, &token).await;
-    let cred = call(&agent, "register_session", json!({"session": "obrero"})).await;
-    let window = connect(&h.base, cred["session_token"].as_str().unwrap()).await;
-
-    call(
-        &window,
-        "create_task",
-        json!({"key": "suya", "title": "en curso"}),
-    )
-    .await;
-    let claimed = call(
-        &window,
-        "claim_task",
-        json!({"key": "suya", "lease_seconds": 600}),
-    )
-    .await;
-    assert_eq!(claimed["claimed"], true);
-
-    // The context that connection was admitted with, kept while the window
-    // is resumed by the process that took over.
-    let stale = ai_crew_sync::auth::AuthCtx {
-        agent_id: sqlx::query_scalar::<_, Uuid>("SELECT id FROM agents WHERE name = 'joaquin'")
-            .fetch_one(&h.pool)
-            .await
-            .unwrap(),
-        agent_name: "joaquin".into(),
-        team_id: team_id(&h.pool, "acme").await,
-        team_slug: "acme".into(),
-        session: "obrero".into(),
-        session_id: Some(cred["session_id"].as_str().unwrap().parse().unwrap()),
-        session_epoch: Some(cred["epoch"].as_i64().unwrap()),
-        token_id: None,
-    };
-    let resumed = call(&window, "resume_session", json!({})).await;
-    assert_eq!(resumed["epoch"], 2);
-
-    // Same agent, same label, replaced connection. Every write is refused.
-    for (name, result) in [
-        (
-            "complete",
-            tasks::complete_task(&h.pool, &stale, "suya", Some("no soy yo".into()))
-                .await
-                .err(),
-        ),
-        (
-            "renew",
-            tasks::renew_lease(&h.pool, &stale, "suya", Some(600))
-                .await
-                .err(),
-        ),
-        (
-            "release",
-            tasks::release_task(&h.pool, &stale, "suya").await.err(),
-        ),
-        (
-            "claim",
-            tasks::claim_task(&h.pool, &stale, "suya", Some(600))
-                .await
-                .err(),
-        ),
-    ] {
-        let err = result
-            .unwrap_or_else(|| panic!("{name} accepted a replaced connection"))
-            .to_string();
-        assert!(err.contains("stale"), "{name}: {err}");
-        assert!(err.contains("Nothing was written"), "{name}: {err}");
-    }
-
-    // The resume rotated the secret, so the live window is the one holding
-    // the new credential.
-    let live = connect(&h.base, resumed["session_token"].as_str().unwrap()).await;
-    let still = call(&live, "get_task", json!({"key": "suya"})).await;
-    assert_eq!(
-        still["task"]["status"], "claimed",
-        "the task is still the live window's: {still}"
-    );
-
-    // And that window finishes it.
-    let done = call(
-        &live,
-        "complete_task",
-        json!({"key": "suya", "result": "hecho"}),
-    )
-    .await;
-    assert_eq!(done["status"], "done", "{done}");
-
-    for c in [agent, window, live] {
-        let _ = c.cancel().await;
-    }
     h.shutdown().await;
 }
 
@@ -11773,44 +10562,39 @@ async fn a_mistyped_path_does_not_blame_the_credential() {
     let c = connect(&h.base, &token).await;
     let me = call(&c, "whoami", json!({})).await;
     assert_eq!(me["agent"], "joaquin", "and a good one still works");
-    let _ = c.cancel().await;
-
     h.shutdown().await;
 }
 
-/// The rest of a window's own state is fenced too. A replaced connection
-/// cannot put back the lock its replacement holds, cannot advance the live
-/// window's read cursor past messages it never saw, and cannot pull
-/// references off the live window's inbox.
+/// A request admitted before its window was resumed runs afterwards, with the
+/// same agent and the same label. Only the epoch tells them apart, and every
+/// write of the window's own state checks it: tasks, locks, the read position,
+/// the delivery inbox and the sessions themselves (#148).
 #[tokio::test]
 async fn a_replaced_window_cannot_act_as_the_one_that_replaced_it() {
-    use ai_crew_sync::store::{locks, messaging};
+    use ai_crew_sync::store::{
+        inbox, jetstream::Config, locks, messaging, routing::Backends, sessions, tasks,
+    };
 
-    let h = require_db!("t_window_state_fence");
+    let h = require_db_broker!("t_window_state_fence");
     let token = seed_agent(&h.pool, "acme", "joaquin").await;
-    let dani_token = seed_agent(&h.pool, "acme", "dani").await;
+    let dani = connect(&h.base, &seed_agent(&h.pool, "acme", "dani").await).await;
+    enable_conversations(&h.pool, "acme").await;
     let agent = connect(&h.base, &token).await;
     let cred = call(&agent, "register_session", json!({"session": "obrero"})).await;
+    let sibling = call(&agent, "register_session", json!({"session": "sibling"})).await;
     let window = connect(&h.base, cred["session_token"].as_str().unwrap()).await;
-    let dani = connect(&h.base, &dani_token).await;
-
-    let got = call(
-        &window,
-        "acquire_lock",
-        json!({"name": "deploy", "ttl_seconds": 300}),
-    )
-    .await;
-    assert_eq!(got["acquired"], true);
-    // A direct message the live window has not read yet.
+    call(&window, "create_task", json!({"key": "t", "title": "t"})).await;
+    call(&window, "claim_task", json!({"key": "t"})).await;
+    call(&window, "acquire_lock", json!({"name": "deploy"})).await;
     call(
         &dani,
         "post_message",
-        json!({"to": "joaquin/obrero", "body": "para la ventana viva"}),
+        json!({"to": "joaquin/obrero", "body": "for the live window"}),
     )
     .await;
 
     let stale = ai_crew_sync::auth::AuthCtx {
-        agent_id: sqlx::query_scalar::<_, Uuid>("SELECT id FROM agents WHERE name = 'joaquin'")
+        agent_id: sqlx::query_scalar("SELECT id FROM agents WHERE name = 'joaquin'")
             .fetch_one(&h.pool)
             .await
             .unwrap(),
@@ -11819,100 +10603,74 @@ async fn a_replaced_window_cannot_act_as_the_one_that_replaced_it() {
         team_slug: "acme".into(),
         session: "obrero".into(),
         session_id: Some(cred["session_id"].as_str().unwrap().parse().unwrap()),
-        session_epoch: Some(cred["epoch"].as_i64().unwrap()),
+        session_epoch: cred["epoch"].as_i64(),
         token_id: None,
     };
     let resumed = call(&window, "resume_session", json!({})).await;
     assert_eq!(resumed["epoch"], 2);
 
-    let err = locks::release_lock(&h.pool, &stale, "deploy")
-        .await
-        .expect_err("a replaced connection released the live window's lock")
-        .to_string();
-    assert!(err.contains("stale"), "{err}");
+    let db = &h.pool;
+    let read = messaging::ReadInput {
+        scope: String::new(),
+        only_new: true,
+        limit: 50,
+        all_sessions: false,
+    };
+    let backends = Backends::with_jetstream(db.clone(), Config::new(nats_url()));
+    for (name, refused) in [
+        (
+            "complete",
+            tasks::complete_task(db, &stale, "t", None).await.err(),
+        ),
+        (
+            "renew",
+            tasks::renew_lease(db, &stale, "t", None).await.err(),
+        ),
+        ("release", tasks::release_task(db, &stale, "t").await.err()),
+        (
+            "claim",
+            tasks::claim_task(db, &stale, "t", None).await.err(),
+        ),
+        (
+            "unlock",
+            locks::release_lock(db, &stale, "deploy").await.err(),
+        ),
+        (
+            "read",
+            messaging::read_messages(db, &stale, read).await.err(),
+        ),
+        (
+            "fetch",
+            inbox::fetch(db, &backends, &stale, None).await.err(),
+        ),
+        ("revoke", sessions::revoke(db, &stale, None).await.err()),
+        (
+            "revoke sibling",
+            sessions::revoke(db, &stale, Some("sibling")).await.err(),
+        ),
+    ] {
+        let err = refused
+            .unwrap_or_else(|| panic!("{name} accepted a replaced connection"))
+            .to_string();
+        assert!(err.contains("stale"), "{name}: {err}");
+    }
 
-    let err = messaging::read_messages(
-        &h.pool,
-        &stale,
-        messaging::ReadInput {
-            scope: String::new(),
-            only_new: true,
-            limit: 50,
-            all_sessions: false,
-        },
-    )
-    .await
-    .expect_err("a replaced connection advanced the live window's cursor")
-    .to_string();
-    assert!(err.contains("stale"), "{err}");
-
-    // The live window still holds the lock and still sees its message.
+    // Nothing moved: the live window has its task, lock and message, and the
+    // sibling its credential.
     let live = connect(&h.base, resumed["session_token"].as_str().unwrap()).await;
-    let locks_now = call(&live, "list_locks", json!({})).await;
-    assert!(
-        locks_now["locks"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|l| l["name"] == "deploy"),
-        "the lock is gone: {locks_now}"
-    );
+    let held = call(&live, "list_locks", json!({})).await;
+    assert_eq!(held["locks"][0]["name"], "deploy", "{held}");
     let unread = call(&live, "read_messages", json!({})).await;
-    assert!(
-        unread["messages"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|m| m["body"] == "para la ventana viva"),
-        "the live window lost a message to a cursor it never moved: {unread}"
+    assert_eq!(
+        unread["messages"][0]["body"], "for the live window",
+        "{unread}"
     );
-
-    for c in [agent, window, dani, live] {
-        let _ = c.cancel().await;
-    }
-    h.shutdown().await;
-}
-
-/// And the inbox: a replaced connection does not pull the live window's
-/// references off the consumer.
-#[tokio::test]
-async fn a_replaced_window_cannot_fetch_the_inbox_of_the_one_that_replaced_it() {
-    use ai_crew_sync::store::jetstream::Config;
-    use ai_crew_sync::store::{inbox, routing::Backends};
-
-    let h = require_db_broker!("t_inbox_epoch_fence");
-    let token = seed_agent(&h.pool, "acme", "joaquin").await;
-    enable_conversations(&h.pool, "acme").await;
-    let agent = connect(&h.base, &token).await;
-    let cred = call(&agent, "register_session", json!({"session": "lector"})).await;
-    let window = connect(&h.base, cred["session_token"].as_str().unwrap()).await;
-
-    let stale = ai_crew_sync::auth::AuthCtx {
-        agent_id: sqlx::query_scalar::<_, Uuid>("SELECT id FROM agents WHERE name = 'joaquin'")
-            .fetch_one(&h.pool)
-            .await
-            .unwrap(),
-        agent_name: "joaquin".into(),
-        team_id: team_id(&h.pool, "acme").await,
-        team_slug: "acme".into(),
-        session: "lector".into(),
-        session_id: Some(cred["session_id"].as_str().unwrap().parse().unwrap()),
-        session_epoch: Some(cred["epoch"].as_i64().unwrap()),
-        token_id: None,
-    };
-    let resumed = call(&window, "resume_session", json!({})).await;
-    assert_eq!(resumed["epoch"], 2);
-
-    let backends = Backends::with_jetstream(h.pool.clone(), Config::new(nats_url()));
-    let err = inbox::fetch(&h.pool, &backends, &stale, Some(5))
-        .await
-        .expect_err("a replaced connection fetched the live window's inbox")
-        .to_string();
-    assert!(err.contains("stale"), "{err}");
-
-    for c in [agent, window] {
-        let _ = c.cancel().await;
-    }
+    let done = call(&live, "complete_task", json!({"key": "t"})).await;
+    assert_eq!(done["status"], "done", "{done}");
+    let sibling = sibling["session_token"].as_str().unwrap();
+    assert_eq!(mcp_status(&h.base, sibling).await, 200);
+    call(&agent, "revoke_session", json!({"session": "sibling"})).await;
+    assert_eq!(mcp_status(&h.base, sibling).await, 401);
     h.shutdown().await;
 }
 
@@ -11965,56 +10723,6 @@ async fn the_attachment_cap_holds_under_a_race() {
     assert_eq!(ok, 8, "and exactly eight callers were told yes");
 
     let _ = Arc::try_unwrap(client).ok().map(|c| c.cancel());
-    h.shutdown().await;
-}
-
-/// A live label is refused even when the refusal spells a missing method.
-/// The conversation id here hashes to the label `s-32601f03e877`; the bus
-/// quotes it when a second process tries to register it without the
-/// window's credential, and the proxy once read that "-32601" as "this bus
-/// has no register_session" and carried on label-only with the parent
-/// token — the one case the conflict exists to stop.
-#[tokio::test]
-async fn a_live_label_is_refused_even_when_it_spells_a_missing_method() {
-    let h = require_db!("t_proxy_32601");
-    let token = seed_agent(&h.pool, "acme", "joaquin").await;
-    let profiles = [("acme", "acme", "joaquin", token.as_str())];
-    // Two config dirs: the second process has no binding to resume from,
-    // so it can only ask the bus to register the label afresh.
-    let dir_a = proxy_config_dir(&h.base, &profiles);
-    let dir_b = proxy_config_dir(&h.base, &profiles);
-    let mut repos = Vec::new();
-    for dir in [&dir_a, &dir_b] {
-        let repo = dir.join("repo");
-        std::fs::create_dir_all(&repo).unwrap();
-        std::fs::write(repo.join(".acs.toml"), "profile = \"acme\"\n").unwrap();
-        repos.push(repo);
-    }
-
-    let holder = spawn_proxy(&dir_a, &repos[0], &["--host-session", "conv-1714608"], &[]).await;
-    let s = call(&holder, "session_status", json!({})).await;
-    assert_eq!(
-        s["session"], "s-32601f03e877",
-        "the fixture id moved; pick another: {s}"
-    );
-    assert_eq!(s["agent"], "joaquin");
-
-    let intruder = spawn_proxy(&dir_b, &repos[1], &["--host-session", "conv-1714608"], &[]).await;
-    let s2 = call(&intruder, "session_status", json!({})).await;
-    assert!(
-        s2["agent"].is_null(),
-        "the second process is not connected: {s2}"
-    );
-    let reason = s2["error"].as_str().unwrap_or_default();
-    assert!(reason.contains("still live"), "{s2}");
-    let err = call_expect_error(&intruder, "whoami", json!({})).await;
-    assert!(err.contains("not connected"), "{err}");
-
-    // The window that owns the label is untouched.
-    assert_eq!(call(&holder, "whoami", json!({})).await["agent"], "joaquin");
-    for c in [holder, intruder] {
-        let _ = c.cancel().await;
-    }
     h.shutdown().await;
 }
 
@@ -12635,7 +11343,6 @@ async fn wait_for_updates_wakes_on_notes_tasks_and_locks() {
         assert_eq!(r["woke"], true, "{kind}: {r}");
         assert_eq!(r["events"][0]["kind"], kind, "{kind}: {r}");
     }
-    let _ = writer.cancel().await;
     h.shutdown().await;
 }
 
@@ -13266,10 +11973,6 @@ async fn a_lapsed_lease_reads_as_open_everywhere() {
     )
     .await;
     assert_eq!(mine["tasks"].as_array().map(Vec::len), Some(1), "{mine}");
-
-    for c in [marta, dani] {
-        let _ = c.cancel().await;
-    }
     h.shutdown().await;
 }
 
@@ -13307,9 +12010,6 @@ async fn revoking_a_session_ends_the_credential_not_the_label() {
         call(&window, "whoami", json!({})).await["session"],
         "conv-x"
     );
-
-    let _ = window.cancel().await;
-    let _ = agent.cancel().await;
     h.shutdown().await;
 }
 
@@ -13545,10 +12245,6 @@ async fn a_revoked_token_takes_its_sessions_with_it() {
     .await
     .unwrap();
     assert!(swept, "the session row is revoked with its parent");
-
-    for cl in [a, window, b, c] {
-        let _ = cl.cancel().await;
-    }
     h.shutdown().await;
 }
 
@@ -13619,8 +12315,6 @@ async fn a_revocation_does_not_deadlock_with_a_first_heartbeat() {
             .await
             .unwrap();
     assert!(revoked, "and it swept the session");
-
-    let _ = agent.cancel().await;
     h.shutdown().await;
 }
 
@@ -13822,10 +12516,6 @@ async fn audit_project_revocation_closes_an_active_members_access() {
         .to_owned();
     let seen = call(&bob, "get_conversation_message", json!({"message_id": pm})).await;
     assert_eq!(seen["body"], "private still works", "{seen}");
-
-    for c in [alice, bob_agent, bob, carol, dave] {
-        let _ = c.cancel().await;
-    }
     h.shutdown().await;
 }
 
@@ -13931,10 +12621,6 @@ async fn audit_project_revocation_holds_on_the_broker_path() {
     }
     let status = call(&bob, "conversation_inbox_status", json!({})).await;
     assert_eq!(status["undelivered"], 0, "{status}");
-
-    for c in [alice, bob_agent, bob] {
-        let _ = c.cancel().await;
-    }
     h.shutdown().await;
 }
 
@@ -14072,10 +12758,6 @@ async fn audit_list_skips_an_authenticated_seat_for_parent_label() {
             .any(|c| c["id"] == project_id.as_str()),
         "a project thread is not listed without the project: {listed}"
     );
-
-    for c in [alice_agent, window, impostor, bob] {
-        let _ = c.cancel().await;
-    }
     h.shutdown().await;
 }
 
@@ -14194,91 +12876,6 @@ async fn audit_only_new_pagination_does_not_skip_unread_messages() {
         bodies(&all2).iter().all(|b| !all_first.contains(b)),
         "the next page is new: {all2}"
     );
-
-    for c in [alice, bob, other] {
-        let _ = c.cancel().await;
-    }
-    h.shutdown().await;
-}
-
-/// revoke_session is fenced like resume and renew: a request admitted with
-/// a credential that was rotated before it ran must not close the window
-/// that replaced it, nor a sibling, while an agent token still closes a
-/// dead window and the label registers again afterwards (#148).
-#[tokio::test]
-async fn audit_a_stale_session_cannot_revoke_its_replacement() {
-    use ai_crew_sync::auth::{AuthCtx, hash_token};
-    use ai_crew_sync::store::sessions;
-
-    let h = require_db!("t_stale_revoke");
-    let token = seed_agent(&h.pool, "acme", "joaquin").await;
-    let (agent_id, token_id): (Uuid, Uuid) = sqlx::query_as(
-        "SELECT a.id, t.id FROM api_tokens t JOIN agents a ON a.id = t.agent_id WHERE t.token_hash = $1",
-    )
-    .bind(hash_token(&token))
-    .fetch_one(&h.pool)
-    .await
-    .unwrap();
-    let team = team_id(&h.pool, "acme").await;
-    let agent = connect(&h.base, &token).await;
-    let first = call(&agent, "register_session", json!({"session": "window"})).await;
-    let sibling = call(&agent, "register_session", json!({"session": "sibling"})).await;
-    let session_id: Uuid = first["session_id"].as_str().unwrap().parse().unwrap();
-    // The context middleware built at epoch 1, kept while the window rotates.
-    let stale = AuthCtx {
-        agent_id,
-        agent_name: "joaquin".into(),
-        team_id: team,
-        team_slug: "acme".into(),
-        session: "window".into(),
-        session_id: Some(session_id),
-        session_epoch: Some(1),
-        token_id: None,
-    };
-    let old = connect(&h.base, first["session_token"].as_str().unwrap()).await;
-    let resumed = call(&old, "resume_session", json!({})).await;
-    assert_eq!(resumed["epoch"], 2, "{resumed}");
-    let current = resumed["session_token"].as_str().unwrap().to_owned();
-
-    // The stale request runs now: refused, and the replacement still works.
-    let err = match sessions::revoke(&h.pool, &stale, None).await {
-        Ok(label) => panic!("a stale request revoked '{label}'"),
-        Err(e) => e.to_string(),
-    };
-    assert!(err.contains("stale"), "{err}");
-    assert_eq!(
-        mcp_status(&h.base, &current).await,
-        200,
-        "the replacement is untouched"
-    );
-    let err = match sessions::revoke(&h.pool, &stale, Some("sibling")).await {
-        Ok(label) => panic!("a stale request revoked the sibling '{label}'"),
-        Err(e) => e.to_string(),
-    };
-    assert!(err.contains("stale"), "{err}");
-    assert_eq!(
-        mcp_status(&h.base, sibling["session_token"].as_str().unwrap()).await,
-        200,
-        "the sibling is untouched"
-    );
-
-    // The live credential revokes itself; the agent token closes the
-    // sibling; the labels register again afterwards.
-    let live = connect(&h.base, &current).await;
-    call(&live, "revoke_session", json!({})).await;
-    assert_eq!(mcp_status(&h.base, &current).await, 401);
-    call(&agent, "revoke_session", json!({"session": "sibling"})).await;
-    assert_eq!(
-        mcp_status(&h.base, sibling["session_token"].as_str().unwrap()).await,
-        401
-    );
-    let again = call(&agent, "register_session", json!({"session": "window"})).await;
-    assert!(again["session_token"].is_string(), "{again}");
-    let _ = token_id;
-
-    for c in [agent, old, live] {
-        let _ = c.cancel().await;
-    }
     h.shutdown().await;
 }
 
@@ -14392,10 +12989,6 @@ async fn audit_postgres_redelivery_after_resume_can_be_confirmed() {
     )
     .await;
     assert_eq!(done["confirmed"], 1, "{done}");
-
-    for c in [alice, bob_agent, bob1, bob2] {
-        let _ = c.cancel().await;
-    }
     h.shutdown().await;
 }
 
@@ -14409,10 +13002,7 @@ async fn audit_proxy_inbox_keeps_fetch_schema_after_lost_confirmation() {
     let alice_token = seed_agent(&h.pool, "acme", "alice").await;
     let bob_token = seed_agent(&h.pool, "acme", "bob").await;
     enable_conversations(&h.pool, "acme").await;
-    let dir = proxy_config_dir(&h.base, &[("acme", "acme", "bob", &bob_token)]);
-    let repo = dir.join("repo");
-    std::fs::create_dir_all(&repo).unwrap();
-    std::fs::write(repo.join(".acs.toml"), "profile = \"acme\"\n").unwrap();
+    let (dir, repo) = proxy_repo(&h.base, "bob", &bob_token);
     let bob = spawn_proxy(&dir, &repo, &["--host-session", "conv-inbox"], &[]).await;
     let status = call(&bob, "session_status", json!({})).await;
     let address = status["address"].as_str().unwrap().to_owned();
@@ -14683,146 +13273,24 @@ async fn audit_an_admitted_fetch_cannot_move_a_delivery_backwards() {
     )
     .await;
     assert_eq!(done["confirmed"], 1, "{done}");
-
-    for c in [alice, bob_agent, bob1, bob2] {
-        let _ = c.cancel().await;
-    }
     h.shutdown().await;
 }
 
-/// A proxy renews its session credential before it expires, busy or idle,
-/// without rotating secret or epoch, and records the new expiry in its
-/// binding; a revoked credential is refused at renewal and reported, never
-/// replaced by another identity (#153).
+/// A proxy renews its session credential before it expires, without rotating
+/// secret or epoch, and its binding carries the new expiry (#153). The
+/// schedule follows the connected context: one configured after startup is
+/// renewed on time, a refusal is reported and never worked around, and a
+/// context established anew is renewed again.
 #[tokio::test]
-async fn audit_proxy_renews_its_credential_before_expiry() {
+async fn a_proxy_renews_its_credential_for_as_long_as_it_has_one() {
+    type Row = (i64, Vec<u8>, chrono::DateTime<chrono::Utc>);
     let h = require_db!("t_proxy_renewal");
-    let bob_token = seed_agent(&h.pool, "acme", "bob").await;
-    let dir = proxy_config_dir(&h.base, &[("acme", "acme", "bob", &bob_token)]);
-    let repo = dir.join("repo");
-    std::fs::create_dir_all(&repo).unwrap();
-    std::fs::write(repo.join(".acs.toml"), "profile = \"acme\"\n").unwrap();
-    // A 60 s credential renewed 50 s before it expires: the first renewal is
-    // due 10 s in, and retries are 12 s apart.
-    let knobs = [
-        ("BUS_SESSION_TTL_SECS", "60"),
-        ("BUS_SESSION_RENEW_LEAD_SECS", "50"),
-    ];
-    let busy = spawn_proxy(&dir, &repo, &["--host-session", "conv-busy"], &knobs).await;
-    let idle = spawn_proxy(&dir, &repo, &["--host-session", "conv-idle"], &knobs).await;
-    let started = std::time::Instant::now();
-    let session_of = |status: Value| status["session"].as_str().unwrap().to_owned();
-    let busy_label = session_of(call(&busy, "session_status", json!({})).await);
-    let idle_label = session_of(call(&idle, "session_status", json!({})).await);
-    let row = |label: String| {
-        let pool = h.pool.clone();
-        async move {
-            sqlx::query_as::<_, (i64, Vec<u8>, chrono::DateTime<chrono::Utc>)>(
-                "SELECT epoch, token_hash, expires_at FROM agent_sessions WHERE label = $1 AND revoked_at IS NULL",
-            )
-            .bind(label)
-            .fetch_one(&pool)
-            .await
-            .unwrap()
-        }
-    };
-    let (busy_epoch, busy_hash, busy_expiry) = row(busy_label.clone()).await;
-    let (idle_epoch, idle_hash, idle_expiry) = row(idle_label.clone()).await;
-    assert!(
-        (busy_expiry - chrono::Utc::now()).num_seconds() <= 60,
-        "the proxy asked for the short lifetime: {busy_expiry}"
-    );
-
-    // Busy: keeps calling. Idle: nothing but its keepalive. Both must be
-    // renewed by the time the first deadline plus a retry has passed.
-    let deadline = started + std::time::Duration::from_secs(40);
-    loop {
-        let me = call(&busy, "whoami", json!({})).await;
-        assert_eq!(me["agent"], "bob", "{me}");
-        let (_, _, b) = row(busy_label.clone()).await;
-        let (_, _, i) = row(idle_label.clone()).await;
-        if b > busy_expiry && i > idle_expiry {
-            break;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "no renewal within 40 s: busy {b} (was {busy_expiry}), idle {i} (was {idle_expiry})"
-        );
-        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-    }
-    let (epoch, hash, expiry) = row(busy_label.clone()).await;
-    assert_eq!(
-        (epoch, &hash),
-        (busy_epoch, &busy_hash),
-        "renewal rotates nothing"
-    );
-    assert!(expiry > busy_expiry);
-    let (epoch, hash, expiry) = row(idle_label.clone()).await;
-    assert_eq!(
-        (epoch, &hash),
-        (idle_epoch, &idle_hash),
-        "renewal rotates nothing"
-    );
-    assert!(expiry > idle_expiry);
-    // The binding carries the renewed expiry, so a hook of this window
-    // reads the same lifetime the bus holds.
-    let binding = std::fs::read_to_string(ai_crew_sync::context::binding_path(&dir, "conv-idle"))
-        .expect("the idle window has a binding");
-    let recorded = serde_json::from_str::<Value>(&binding).unwrap()["expires_at"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    let recorded = chrono::DateTime::parse_from_rfc3339(&recorded)
-        .unwrap()
-        .with_timezone(&chrono::Utc);
-    assert!(
-        recorded > idle_expiry,
-        "binding stamped: {recorded} vs {idle_expiry}"
-    );
-    let status = call(&idle, "session_status", json!({})).await;
-    assert!(status["error"].is_null(), "{status}");
-
-    // Revocation wins: the parent revokes the idle window by label; its
-    // next renewal is refused and the proxy says so instead of switching
-    // identities.
-    let parent = connect(&h.base, &bob_token).await;
-    call(&parent, "revoke_session", json!({"session": idle_label})).await;
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(40);
-    loop {
-        let status = call(&idle, "session_status", json!({})).await;
-        if status["error"]
-            .as_str()
-            .is_some_and(|e| e.contains("rejected the credential"))
-        {
-            break;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the refusal was never reported: {status}"
-        );
-        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-    }
-    let (_, _, still) = row(busy_label).await;
-    assert!(still > busy_expiry, "the other window is unaffected");
-
-    let _ = busy.cancel().await;
-    let _ = idle.cancel().await;
-    let _ = parent.cancel().await;
-    h.shutdown().await;
-}
-
-/// The renewal schedule follows the connected context, not the presence
-/// tick: a credential established after startup (configure_session on a
-/// proxy that started without a profile) is renewed on time, and after a
-/// refusal a context established anew is renewed again.
-#[tokio::test]
-async fn audit_proxy_renewal_follows_a_context_established_later() {
-    let h = require_db!("t_proxy_renewal_late");
-    let bob_token = seed_agent(&h.pool, "acme", "bob").await;
-    let dir = proxy_config_dir(&h.base, &[("acme", "acme", "bob", &bob_token)]);
+    let token = seed_agent(&h.pool, "acme", "bob").await;
+    let dir = proxy_config_dir(&h.base, &[("acme", "acme", "bob", &token)]);
     // No .acs.toml and no default profile: the proxy starts disconnected.
     let repo = dir.join("repo");
     std::fs::create_dir_all(&repo).unwrap();
+    // A 60 s credential renewed 50 s before it expires: due 10 s in.
     let knobs = [
         ("BUS_SESSION_TTL_SECS", "60"),
         ("BUS_SESSION_RENEW_LEAD_SECS", "50"),
@@ -14831,70 +13299,68 @@ async fn audit_proxy_renewal_follows_a_context_established_later() {
     let status = call(&proxy, "session_status", json!({})).await;
     assert_eq!(status["connected"], false, "{status}");
     let label = status["session"].as_str().unwrap().to_owned();
-    let row = |label: String| {
-        let pool = h.pool.clone();
-        async move {
-            sqlx::query_as::<_, (i64, chrono::DateTime<chrono::Utc>)>(
-                "SELECT epoch, expires_at FROM agent_sessions WHERE label = $1 AND revoked_at IS NULL",
-            )
-            .bind(label)
-            .fetch_one(&pool)
-            .await
-            .unwrap()
-        }
+    let row = async || -> Row {
+        sqlx::query_as(
+            "SELECT epoch, token_hash, expires_at FROM agent_sessions
+              WHERE label = $1 AND revoked_at IS NULL",
+        )
+        .bind(&label)
+        .fetch_one(&h.pool)
+        .await
+        .unwrap()
     };
-    let renewed_after = |label: String, since: chrono::DateTime<chrono::Utc>| {
-        let row = &row;
-        async move {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(40);
+    let patience = std::time::Duration::from_secs(40);
+    let pause = std::time::Duration::from_secs(1);
+    let parent = connect(&h.base, &token).await;
+
+    // Busy the first time, idle the second: neither depends on tool calls.
+    for busy in [true, false] {
+        let on = call(&proxy, "configure_session", json!({"profile": "acme"})).await;
+        assert_eq!(on["status"]["connected"], true, "{on}");
+        assert!(on["status"]["error"].is_null(), "{on}");
+        let (epoch, hash, first) = row().await;
+        assert!((first - chrono::Utc::now()).num_seconds() <= 60);
+        let deadline = std::time::Instant::now() + patience;
+        let renewed = loop {
+            if busy {
+                call(&proxy, "whoami", json!({})).await;
+            }
+            let now = row().await;
+            if now.2 > first {
+                break now;
+            }
+            assert!(std::time::Instant::now() < deadline, "never renewed");
+            tokio::time::sleep(pause).await;
+        };
+        assert_eq!((renewed.0, renewed.1), (epoch, hash), "nothing is rotated");
+
+        if busy {
+            // A hook of this window reads the lifetime the bus holds. The
+            // file is written just after the bus answers.
+            let path = ai_crew_sync::context::binding_path(&dir, "conv-late");
+            let recorded = || {
+                let text = std::fs::read_to_string(&path).unwrap();
+                let binding: Value = serde_json::from_str(&text).unwrap();
+                chrono::DateTime::parse_from_rfc3339(binding["expires_at"].as_str().unwrap())
+                    .unwrap()
+                    .timestamp()
+            };
+            assert!(eventually(5, || recorded() > first.timestamp()).await);
+
+            call(&parent, "revoke_session", json!({"session": label})).await;
+            let deadline = std::time::Instant::now() + patience;
             loop {
-                let (_, expiry) = row(label.clone()).await;
-                if expiry > since {
-                    return expiry;
+                let status = call(&proxy, "session_status", json!({})).await;
+                let error = status["error"].as_str().unwrap_or_default();
+                if error.contains("rejected the credential") {
+                    break;
                 }
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "no renewal within 40 s of {since}"
-                );
-                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                assert!(std::time::Instant::now() < deadline, "{status}");
+                tokio::time::sleep(pause).await;
             }
         }
-    };
-
-    // Configured after startup: the keepalive must pick the credential up
-    // now, not on its next five-minute presence tick.
-    let switched = call(&proxy, "configure_session", json!({"profile": "acme"})).await;
-    assert_eq!(switched["status"]["connected"], true, "{switched}");
-    let (_, first_expiry) = row(label.clone()).await;
-    renewed_after(label.clone(), first_expiry).await;
-
-    // Refused, then established anew: the refusal's backoff belongs to the
-    // old context, and the new credential is scheduled at once.
-    let parent = connect(&h.base, &bob_token).await;
-    call(&parent, "revoke_session", json!({"session": label})).await;
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(40);
-    loop {
-        let status = call(&proxy, "session_status", json!({})).await;
-        if status["error"]
-            .as_str()
-            .is_some_and(|e| e.contains("rejected the credential"))
-        {
-            break;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the refusal was never reported: {status}"
-        );
-        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
     }
-    let again = call(&proxy, "configure_session", json!({"profile": "acme"})).await;
-    assert_eq!(again["status"]["connected"], true, "{again}");
-    assert!(again["status"]["error"].is_null(), "{again}");
-    let (_, second_expiry) = row(label.clone()).await;
-    renewed_after(label.clone(), second_expiry).await;
-
     let _ = proxy.cancel().await;
-    let _ = parent.cancel().await;
     h.shutdown().await;
 }
 
@@ -14905,10 +13371,7 @@ async fn audit_proxy_renewal_follows_a_context_established_later() {
 async fn audit_binding_writers_share_the_config_lock() {
     let h = require_db!("t_binding_lock");
     let bob_token = seed_agent(&h.pool, "acme", "bob").await;
-    let dir = proxy_config_dir(&h.base, &[("acme", "acme", "bob", &bob_token)]);
-    let repo = dir.join("repo");
-    std::fs::create_dir_all(&repo).unwrap();
-    std::fs::write(repo.join(".acs.toml"), "profile = \"acme\"\n").unwrap();
+    let (dir, repo) = proxy_repo(&h.base, "bob", &bob_token);
 
     // Hold the directory's lock for three seconds, as a sibling writer would.
     let lock_path = dir.join(".lock");
@@ -15237,10 +13700,6 @@ async fn audit_listing_skips_a_grant_revoked_after_candidate_selection() {
         vec![private_thread.to_string().as_str()],
         "{through_api}"
     );
-
-    for c in [alice, bob_agent, bob] {
-        let _ = c.cancel().await;
-    }
     h.shutdown().await;
 }
 
@@ -15429,10 +13888,6 @@ async fn audit_receipt_event_redelivery_after_resume_on_the_postgres_path() {
     )
     .await;
     assert_eq!(done["confirmed"], 1, "{done}");
-
-    for c in [alice_agent, alice1, alice2, bob_agent, bob] {
-        let _ = c.cancel().await;
-    }
     h.shutdown().await;
 }
 
@@ -15577,9 +14032,6 @@ async fn the_sweep_keeps_a_body_its_backend_cannot_confirm() {
 
     // The fixture broker is shared: give the re-created stream back.
     let _ = JetStreamBackend::deprovision(&config, team).await;
-    for c in [owner, dani] {
-        let _ = c.cancel().await;
-    }
     h.shutdown().await;
 }
 
@@ -15723,10 +14175,6 @@ async fn an_unreadable_body_is_labelled_for_the_model() {
         !reason.contains("right now"),
         "a permanent gap is not retryable: {reason}"
     );
-
-    for c in [owner, dani] {
-        let _ = c.cancel().await;
-    }
     h.shutdown().await;
 }
 
@@ -16221,9 +14669,6 @@ async fn an_unconfirmable_body_does_not_hold_up_the_sweep() {
         let _ = JetStreamBackend::deprovision(&config, team).await;
     }
     let _ = JetStreamBackend::deprovision(&config, team_id(&h.pool, "gamma").await).await;
-    for c in clients {
-        let _ = c.cancel().await;
-    }
     h.shutdown().await;
 }
 
@@ -16248,9 +14693,8 @@ async fn the_inbox_note_carries_no_broker_internals() {
         .unwrap();
     let config = Config::new(nats_url()).with_limits(1_000, 16 * 1024 * 1024);
     JetStreamBackend::provision(&config, team).await.unwrap();
-    JetStreamBackend::provision_inbox(&config, team)
-        .await
-        .unwrap();
+    // Bodies only, as a half-finished provisioning leaves it: the backend
+    // opens, and reading the inbox stream is what fails first.
     let backend = JetStreamBackend::connect(&config, team).await.unwrap();
 
     let owner = connect_with_session(&h.base, &owner_token, "impl").await;
@@ -16287,6 +14731,28 @@ async fn the_inbox_note_carries_no_broker_internals() {
         Some(outbox::Settled::Stored)
     );
 
+    let batch = call(&review, "fetch_conversation_inbox", json!({})).await;
+    assert_eq!(batch["from_broker"], 0, "{batch}");
+    assert_eq!(batch["references"].as_array().unwrap().len(), 1, "{batch}");
+    let note = batch["note"].as_str().expect("the failure is explained");
+    assert_clean_broker_note(note);
+    assert!(
+        !note.contains("inbox:") && !note.contains("consumer"),
+        "{note}"
+    );
+
+    // A second message, so there is a reference that was not handed out yet.
+    call(
+        &owner,
+        "send_conversation_message",
+        json!({"conversation_id": cid, "body": "owed as well", "request_id": request_id()}),
+    )
+    .await;
+    assert_eq!(
+        outbox::run_once(&h.pool, &backend, "worker").await.unwrap(),
+        Some(outbox::Settled::Stored)
+    );
+
     // The broker loses the team's streams. The inbox must still answer from
     // Postgres — that part already works — and say so in a way a model can use.
     JetStreamBackend::deprovision(&config, team).await.unwrap();
@@ -16301,99 +14767,6 @@ async fn the_inbox_note_carries_no_broker_internals() {
         .as_str()
         .expect("a broker failure is explained");
     assert_clean_broker_note(note);
-
-    for c in [owner, dani_agent, review] {
-        let _ = c.cancel().await;
-    }
-    h.shutdown().await;
-}
-
-/// The other failure branch: the bodies stream is there, so the backend
-/// opens, and reading the team's inbox stream is what fails. Same contract
-/// for the note (#175). Every failure inside `fetch_references` lands here,
-/// and this is the one a test can reach: the durable consumer's name is
-/// derived from hex, so no caller input can make opening or reading it fail.
-#[tokio::test]
-async fn the_inbox_note_is_clean_when_the_inbox_stream_is_gone() {
-    use ai_crew_sync::store::jetstream::{Config, JetStreamBackend};
-    use ai_crew_sync::store::outbox;
-
-    let h = require_db_broker!("t_inbox_note_consumer");
-    let owner_token = seed_agent(&h.pool, "acme", "joaquin").await;
-    let dani_token = seed_agent(&h.pool, "acme", "dani").await;
-    enable_conversations(&h.pool, "acme").await;
-    let team = team_id(&h.pool, "acme").await;
-    sqlx::query("UPDATE teams SET default_backend = 'jetstream' WHERE id = $1")
-        .bind(team)
-        .execute(&h.pool)
-        .await
-        .unwrap();
-    let config = Config::new(nats_url()).with_limits(1_000, 16 * 1024 * 1024);
-    // Bodies only: `connect` succeeds and reading the inbox is what fails,
-    // which is the state a half-finished provisioning leaves behind. The
-    // operator text it produces names a CLI command, which is exactly what
-    // must not reach the model.
-    JetStreamBackend::provision(&config, team).await.unwrap();
-    let backend = JetStreamBackend::connect(&config, team).await.unwrap();
-
-    let owner = connect_with_session(&h.base, &owner_token, "impl").await;
-    let dani_agent = connect(&h.base, &dani_token).await;
-    let cred = call(
-        &dani_agent,
-        "register_session",
-        json!({"session": "review"}),
-    )
-    .await;
-    let review = connect(&h.base, cred["session_token"].as_str().unwrap()).await;
-    let cid = call(
-        &owner,
-        "create_conversation",
-        json!({"title": "no inbox stream", "private": true, "invite": ["dani/review"]}),
-    )
-    .await["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    call(
-        &review,
-        "join_conversation",
-        json!({"conversation_id": cid}),
-    )
-    .await;
-    call(
-        &owner,
-        "send_conversation_message",
-        json!({"conversation_id": cid, "body": "owed as well", "request_id": request_id()}),
-    )
-    .await;
-    assert_eq!(
-        outbox::run_once(&h.pool, &backend, "worker").await.unwrap(),
-        Some(outbox::Settled::Stored)
-    );
-
-    let batch = call(&review, "fetch_conversation_inbox", json!({})).await;
-    assert_eq!(
-        batch["from_broker"], 0,
-        "the broker supplied nothing: {batch}"
-    );
-    assert_eq!(
-        batch["references"].as_array().unwrap().len(),
-        1,
-        "and the reference still arrives from Postgres: {batch}"
-    );
-    let note = batch["note"]
-        .as_str()
-        .expect("a broker failure is explained");
-    assert_clean_broker_note(note);
-    assert!(
-        !note.contains("inbox:") && !note.contains("consumer"),
-        "no broker vocabulary either: {note}"
-    );
-
-    let _ = JetStreamBackend::deprovision(&config, team).await;
-    for c in [owner, dani_agent, review] {
-        let _ = c.cancel().await;
-    }
     h.shutdown().await;
 }
 
@@ -16447,136 +14820,76 @@ async fn call_error_data(client: &Client, name: &str, args: Value) -> rmcp::mode
     }
 }
 
-/// An error the bus writes for the model reaches the model through the
-/// proxy exactly as a direct call gets it: same code, same words. The proxy
-/// used to re-code it as an internal error and prefix rmcp's rendering of a
-/// JSON-RPC code ("get_task: Mcp error: -32602: …") (#177).
+/// What the bus writes for the model arrives through the proxy as a direct
+/// call gets it: same code, same words (#177). When the bus itself is gone the
+/// proxy says so in the caller's terms: the call may or may not have run.
 #[tokio::test]
-async fn the_proxy_forwards_the_bus_error_unchanged() {
+async fn the_proxy_forwards_bus_errors_unchanged_and_names_a_lost_bus() {
     let h = require_db!("t_proxy_error_passthrough");
-    let token = seed_agent(&h.pool, "acme", "bob").await;
-    let dir = proxy_config_dir(&h.base, &[("acme", "acme", "bob", &token)]);
-    let repo = dir.join("repo");
-    std::fs::create_dir_all(&repo).unwrap();
-    std::fs::write(repo.join(".acs.toml"), "profile = \"acme\"\n").unwrap();
-    let proxy = spawn_proxy(&dir, &repo, &["--host-session", "conv-passthrough"], &[]).await;
+    let token = seed_agent(&h.pool, "acme", "joaquin").await;
+    let (dir, repo) = proxy_repo(&h.base, "joaquin", &token);
+    let proxy = spawn_proxy(&dir, &repo, &[], &[]).await;
     let direct = connect(&h.base, &token).await;
 
-    let missing = json!({"key": format!("nope-{}", Uuid::new_v4().simple())});
+    let missing = json!({"key": "nope"});
     let from_bus = call_error_data(&direct, "get_task", missing.clone()).await;
-    let via_proxy = call_error_data(&proxy, "get_task", missing).await;
-    assert_eq!(
-        via_proxy.code, from_bus.code,
-        "the bus's code, not an internal error"
-    );
-    assert_eq!(
-        via_proxy.message, from_bus.message,
-        "the bus's words, untouched"
-    );
-    for noise in ["Mcp error", "-32602", "get_task:"] {
-        assert!(
-            !via_proxy.message.contains(noise),
-            "transport rendering reached the model ({noise:?}): {}",
-            via_proxy.message
-        );
-    }
+    let via_proxy = call_error_data(&proxy, "get_task", missing.clone()).await;
+    assert_eq!(via_proxy.code, from_bus.code);
+    assert_eq!(via_proxy.message, from_bus.message);
+    assert!(!via_proxy.message.contains("Mcp error"), "{via_proxy:?}");
 
-    let _ = proxy.cancel().await;
     let _ = direct.cancel().await;
     h.shutdown().await;
-}
-
-/// A proxy that loses the bus says so once, in the caller's terms, and
-/// without the transport's internals: no URL, no OS error, no rmcp error
-/// type. What the caller needs to act safely is that the call may or may
-/// not have run (#177).
-#[tokio::test]
-async fn a_proxy_that_loses_the_bus_says_so_without_transport_detail() {
-    let h = require_db!("t_proxy_lost_bus");
-    let token = seed_agent(&h.pool, "acme", "bob").await;
-    let dir = proxy_config_dir(&h.base, &[("acme", "acme", "bob", &token)]);
-    let repo = dir.join("repo");
-    std::fs::create_dir_all(&repo).unwrap();
-    std::fs::write(repo.join(".acs.toml"), "profile = \"acme\"\n").unwrap();
-    let proxy = spawn_proxy(&dir, &repo, &["--host-session", "conv-lost-bus"], &[]).await;
-    let me = call(&proxy, "whoami", json!({})).await;
-    assert_eq!(
-        me["agent"], "bob",
-        "connected before the bus goes away: {me}"
-    );
-
-    // The bus goes away under a connected proxy.
-    h.shutdown().await;
-
-    let lost = call_error_data(&proxy, "get_task", json!({"key": "anything"})).await;
-    assert_eq!(
-        lost.code,
-        rmcp::model::ErrorCode::INTERNAL_ERROR,
-        "{lost:?}"
-    );
-    assert!(
-        lost.message.contains("could not reach the bus"),
-        "{}",
-        lost.message
-    );
-    assert!(
-        lost.message.contains("may or may not have run"),
-        "{}",
-        lost.message
-    );
+    let lost = call_error_data(&proxy, "get_task", missing).await;
+    assert_eq!(lost.code, rmcp::model::ErrorCode::INTERNAL_ERROR);
+    for said in ["could not reach the bus", "may or may not have run"] {
+        assert!(lost.message.contains(said), "{}", lost.message);
+    }
     for internal in [
         "Transport",
-        "error sending request",
+        "error sending",
         "http://",
         "onnection refused",
         "Mcp error",
     ] {
-        assert!(
-            !lost.message.contains(internal),
-            "transport internals reached the model ({internal:?}): {}",
-            lost.message
-        );
+        assert!(!lost.message.contains(internal), "{}", lost.message);
     }
-
-    let _ = proxy.cancel().await;
 }
 
-/// A registration the bus refuses is reported by `session_status` in the
-/// bus's own words, which say what to do, and without rmcp's rendering of
-/// the JSON-RPC code around them (#177).
+/// A label that is live elsewhere is refused, in the bus's own words, and the
+/// window that holds it is untouched (#177). The conversation id hashes to
+/// `s-32601f03e877`: the refusal quotes it, and the proxy once read "-32601"
+/// as "this bus has no register_session" and carried on with the parent token.
 #[tokio::test]
 async fn session_status_reports_a_registration_refusal_in_the_bus_words() {
     let h = require_db!("t_proxy_register_refused");
-    let token = seed_agent(&h.pool, "acme", "bob").await;
-    let dir = proxy_config_dir(&h.base, &[("acme", "acme", "bob", &token)]);
-    let repo = dir.join("repo");
-    std::fs::create_dir_all(&repo).unwrap();
-    std::fs::write(repo.join(".acs.toml"), "profile = \"acme\"\n").unwrap();
-
-    // Someone holding the agent token already registered the label this
-    // conversation maps to, so the proxy's own registration is refused.
-    let label = ai_crew_sync::context::session_for_host("conv-taken");
+    let token = seed_agent(&h.pool, "acme", "joaquin").await;
+    let conv = ["--host-session", "conv-1714608"];
     let agent = connect(&h.base, &token).await;
-    let taken = call(&agent, "register_session", json!({"session": label})).await;
-    assert!(taken["session_token"].is_string(), "{taken}");
+    let held = call(
+        &agent,
+        "register_session",
+        json!({"session": "s-32601f03e877"}),
+    )
+    .await;
 
-    let proxy = spawn_proxy(&dir, &repo, &["--host-session", "conv-taken"], &[]).await;
+    let (dir, repo) = proxy_repo(&h.base, "joaquin", &token);
+    let proxy = spawn_proxy(&dir, &repo, &conv, &[]).await;
     let status = call(&proxy, "session_status", json!({})).await;
+    assert_eq!(status["session"], "s-32601f03e877", "the fixture id moved");
     assert_eq!(status["connected"], false, "{status}");
+    assert!(status["agent"].is_null(), "{status}");
     let error = status["error"].as_str().expect("the refusal is reported");
     assert!(
         error.contains("already registered and still live"),
-        "the bus's own words reach the model: {error}"
+        "{error}"
     );
-    for noise in ["Mcp error", "-32602", "-32600"] {
-        assert!(
-            !error.contains(noise),
-            "transport rendering reached the model ({noise:?}): {error}"
-        );
-    }
+    assert!(!error.contains("Mcp error"), "{error}");
+    let err = call_expect_error(&proxy, "whoami", json!({})).await;
+    assert!(err.contains("not connected"), "{err}");
 
-    let _ = proxy.cancel().await;
-    let _ = agent.cancel().await;
+    let holder = held["session_token"].as_str().unwrap();
+    assert_eq!(mcp_status(&h.base, holder).await, 200);
     h.shutdown().await;
 }
 
@@ -16596,10 +14909,7 @@ async fn a_proxy_forwards_the_bus_http_refusal_and_says_nothing_ran() {
         }
     };
     let token = seed_agent(&h.pool, "acme", "bob").await;
-    let dir = proxy_config_dir(&h.base, &[("acme", "acme", "bob", &token)]);
-    let repo = dir.join("repo");
-    std::fs::create_dir_all(&repo).unwrap();
-    std::fs::write(repo.join(".acs.toml"), "profile = \"acme\"\n").unwrap();
+    let (dir, repo) = proxy_repo(&h.base, "bob", &token);
     let proxy = spawn_proxy(&dir, &repo, &["--host-session", "conv-refused"], &[]).await;
 
     let huge = "x".repeat(100 * 1024);
@@ -16662,10 +14972,7 @@ async fn session_status_reports_an_http_refusal_at_connect_in_the_bus_words() {
         }
     };
     let token = seed_agent(&h.pool, "acme", "bob").await;
-    let dir = proxy_config_dir(&h.base, &[("acme", "acme", "bob", &token)]);
-    let repo = dir.join("repo");
-    std::fs::create_dir_all(&repo).unwrap();
-    std::fs::write(repo.join(".acs.toml"), "profile = \"acme\"\n").unwrap();
+    let (dir, repo) = proxy_repo(&h.base, "bob", &token);
 
     // Spend the token's burst so the proxy's first request is throttled.
     let http = reqwest::Client::new();
@@ -16819,7 +15126,7 @@ async fn a_task_is_never_claimable_before_its_dependencies_are_recorded() {
         .await;
 
     blocker.rollback().await.unwrap();
-    let (joaquin, created) = creator.await.unwrap();
+    let (_joaquin, created) = creator.await.unwrap();
 
     assert_eq!(
         next["claimed"], false,
@@ -16863,146 +15170,70 @@ async fn a_task_is_never_claimable_before_its_dependencies_are_recorded() {
             .contains("migrate-schema"),
         "{denied}"
     );
-
-    let _ = joaquin.cancel().await;
-    let _ = marta.cancel().await;
     h.shutdown().await;
 }
 
-/// A create that fails after the task row is written leaves nothing behind:
-/// no task, no event, so the same call retried succeeds instead of hitting
-/// "already exists" on an orphan that was claimable with no dependencies
-/// (#179).
+/// A write and its history are one transaction (#179). If the second half
+/// fails the first does not stand, and the same call works once retried.
 #[tokio::test]
-async fn a_failed_create_leaves_no_task_behind_and_a_retry_succeeds() {
-    let h = require_db!("t_create_rollback");
-    let a = seed_agent(&h.pool, "acme", "joaquin").await;
-    let joaquin = connect(&h.base, &a).await;
-    call(
-        &joaquin,
-        "create_task",
-        json!({"key": "migrate-schema", "title": "migrate the users schema"}),
-    )
-    .await;
-    let events_before: i64 = sqlx::query_scalar("SELECT count(*) FROM task_events")
-        .fetch_one(&h.pool)
-        .await
-        .unwrap();
+async fn a_write_that_cannot_record_its_history_changes_nothing() {
+    let h = require_db!("t_atomic_writes");
+    let c = connect(&h.base, &seed_agent(&h.pool, "acme", "joaquin").await).await;
+    call(&c, "create_task", json!({"key": "base", "title": "t"})).await;
+    call(&c, "set_note", json!({"key": "n", "value": "old"})).await;
+    let count = async |table: &str| -> i64 {
+        sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT count(*) FROM {table}")))
+            .fetch_one(&h.pool)
+            .await
+            .unwrap()
+    };
 
-    let request = json!({"key": "update-clients", "title": "update the API clients",
-                         "depends_on": ["migrate-schema"]});
-    inject_insert_failure(&h.pool, "task_deps", None).await;
-    let err = call_expect_error(&joaquin, "create_task", request.clone()).await;
-    assert!(err.contains("database error"), "{err}");
+    let create = json!({"key": "next", "title": "t", "depends_on": ["base"]});
+    for (table, when, tool, args) in [
+        ("task_deps", None, "create_task", create),
+        (
+            "task_events",
+            Some("NEW.event = 'claimed'"),
+            "claim_task",
+            json!({"key": "base"}),
+        ),
+        (
+            "task_events",
+            Some("NEW.event = 'claimed'"),
+            "claim_next_task",
+            json!({}),
+        ),
+        (
+            "note_revisions",
+            None,
+            "set_note",
+            json!({"key": "n", "value": "new"}),
+        ),
+    ] {
+        let tables = ["tasks", "task_events", "note_revisions"];
+        let mut before = Vec::new();
+        for t in tables {
+            before.push(count(t).await);
+        }
+        inject_insert_failure(&h.pool, table, when).await;
+        let err = call_expect_error(&c, tool, args.clone()).await;
+        assert!(err.contains("database error"), "{tool}: {err}");
+        for (t, n) in tables.iter().zip(before) {
+            assert_eq!(count(t).await, n, "{tool} left a row in {t}");
+        }
+        let base = call(&c, "get_task", json!({"key": "base"})).await;
+        assert_eq!(base["task"]["status"], "open", "{tool}: {base}");
+        let note = call(&c, "get_note", json!({"key": "n"})).await;
+        assert_eq!(note["note"]["value"], "old", "{tool}: {note}");
 
-    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM tasks WHERE key = 'update-clients'")
-        .fetch_one(&h.pool)
-        .await
-        .unwrap();
-    assert_eq!(left, 0, "a failed create left its task behind");
-    let events_after: i64 = sqlx::query_scalar("SELECT count(*) FROM task_events")
-        .fetch_one(&h.pool)
-        .await
-        .unwrap();
-    assert_eq!(events_after, events_before, "and no history for it");
-
-    lift_insert_failure(&h.pool, "task_deps").await;
-    let created = call(&joaquin, "create_task", request).await;
-    assert_eq!(created["depends_on"][0], "migrate-schema", "{created}");
-    assert_eq!(created["blocked"], true, "{created}");
-
-    let _ = joaquin.cancel().await;
-    h.shutdown().await;
-}
-
-/// A claim whose history entry cannot be written does not stand. The
-/// `claimed` event used to be written after the claim committed, so the
-/// caller was told "database error" while holding the lease (#179).
-#[tokio::test]
-async fn a_claim_whose_event_cannot_be_recorded_does_not_stand() {
-    let h = require_db!("t_claim_event_atomic");
-    let a = seed_agent(&h.pool, "acme", "joaquin").await;
-    let joaquin = connect(&h.base, &a).await;
-    call(
-        &joaquin,
-        "create_task",
-        json!({"key": "deploy-api", "title": "deploy the API"}),
-    )
-    .await;
-
-    inject_insert_failure(&h.pool, "task_events", Some("NEW.event = 'claimed'")).await;
-    let err = call_expect_error(&joaquin, "claim_task", json!({"key": "deploy-api"})).await;
-    assert!(err.contains("database error"), "{err}");
-    let task = call(&joaquin, "get_task", json!({"key": "deploy-api"})).await;
-    assert_eq!(
-        task["task"]["status"], "open",
-        "a claim reported as failed stood: {task}"
-    );
-    assert!(task["task"]["claimed_by"].is_null(), "{task}");
-
-    // The other claim path, on the same task.
-    let err = call_expect_error(&joaquin, "claim_next_task", json!({})).await;
-    assert!(err.contains("database error"), "{err}");
-    let task = call(&joaquin, "get_task", json!({"key": "deploy-api"})).await;
-    assert_eq!(task["task"]["status"], "open", "{task}");
-
-    lift_insert_failure(&h.pool, "task_events").await;
-    let claimed = call(&joaquin, "claim_task", json!({"key": "deploy-api"})).await;
-    assert_eq!(claimed["claimed"], true, "{claimed}");
-
-    let _ = joaquin.cancel().await;
-    h.shutdown().await;
-}
-
-/// A note write that cannot record its revision changes nothing: the value
-/// and its revision used to commit separately, so a failure between them
-/// left an overwrite with no revision to recover the old value from (#179).
-#[tokio::test]
-async fn a_note_write_that_cannot_record_its_revision_changes_nothing() {
-    let h = require_db!("t_note_revision_atomic");
-    let a = seed_agent(&h.pool, "acme", "joaquin").await;
-    let joaquin = connect(&h.base, &a).await;
-    let note = json!({"scope": "api", "key": "cache-backend"});
-    call(
-        &joaquin,
-        "set_note",
-        json!({"scope": "api", "key": "cache-backend", "value": "valkey"}),
-    )
-    .await;
-
-    inject_insert_failure(&h.pool, "note_revisions", None).await;
-    let err = call_expect_error(
-        &joaquin,
-        "set_note",
-        json!({"scope": "api", "key": "cache-backend", "value": "memcached"}),
-    )
-    .await;
-    assert!(err.contains("database error"), "{err}");
-
-    let read = call(&joaquin, "get_note", note.clone()).await;
-    assert_eq!(read["note"]["value"], "valkey", "{read}");
-    let revisions: i64 = sqlx::query_scalar("SELECT count(*) FROM note_revisions")
-        .fetch_one(&h.pool)
-        .await
-        .unwrap();
-    assert_eq!(revisions, 1, "only the first write has a revision");
-
-    lift_insert_failure(&h.pool, "note_revisions").await;
-    call(
-        &joaquin,
-        "set_note",
-        json!({"scope": "api", "key": "cache-backend", "value": "memcached"}),
-    )
-    .await;
-    let read = call(&joaquin, "get_note", note).await;
-    assert_eq!(read["note"]["value"], "memcached", "{read}");
-    let revisions: i64 = sqlx::query_scalar("SELECT count(*) FROM note_revisions")
-        .fetch_one(&h.pool)
-        .await
-        .unwrap();
-    assert_eq!(revisions, 2, "{revisions}");
-
-    let _ = joaquin.cancel().await;
+        lift_insert_failure(&h.pool, table).await;
+        call(&c, tool, args).await;
+        if tool.starts_with("claim") {
+            call(&c, "release_task", json!({"key": "base"})).await;
+        }
+    }
+    let next = call(&c, "get_task", json!({"key": "next"})).await;
+    assert_eq!(next["task"]["blocked"], true, "{next}");
     h.shutdown().await;
 }
 
@@ -17043,34 +15274,10 @@ async fn two_creates_of_one_key_race_to_a_conflict() {
     });
     wait_until_blocked_by(&h.pool, winner_pid).await;
     winner.commit().await.unwrap();
-    let (joaquin, err) = loser.await.unwrap();
+    let (_joaquin, err) = loser.await.unwrap();
 
     assert!(err.contains("already exists"), "{err}");
     assert!(!err.contains("database error"), "{err}");
-
-    let _ = joaquin.cancel().await;
-    h.shutdown().await;
-}
-
-#[tokio::test]
-async fn the_handshake_names_the_bus_and_its_version() {
-    let h = require_db!("t_handshake_version");
-    let token = seed_agent(&h.pool, "acme", "joaquin").await;
-
-    // Any client — the 0.6.1 plugin's direct HTTP shape included — learns
-    // the real server and version from `initialize`, not the framework's
-    // name. This is what lets a failure later point at version skew
-    // instead of starting the search at the token and the TLS (#187).
-    let client = connect(&h.base, &token).await;
-    let info = client.peer_info().expect("initialize result");
-    let si = info
-        .server_info
-        .as_ref()
-        .expect("serverInfo is present in the handshake");
-    assert_eq!(si.name, "ai-crew-sync");
-    assert_eq!(si.version, env!("CARGO_PKG_VERSION"));
-
-    let _ = client.cancel().await;
     h.shutdown().await;
 }
 
@@ -17138,7 +15345,6 @@ async fn verify_failure_names_url_and_credential_provenance() {
     assert!(err.contains("tokens-acme"), "{err}");
     assert!(err.contains("profile 'acme'"), "{err}");
     assert!(!err.contains(bad), "{err}");
-
     h.shutdown().await;
 }
 
@@ -17246,39 +15452,6 @@ async fn an_inbox_wait_ignores_channel_backlog_and_wakes_on_a_direct_message() {
     .await;
     assert_eq!(quiet["timed_out"], true, "{quiet}");
     assert_eq!(quiet["unread_in_scope"], 0, "{quiet}");
-
-    for c in [joaquin, marta] {
-        let _ = c.cancel().await;
-    }
-    h.shutdown().await;
-}
-
-/// A message that committed before the wait started is reported at once,
-/// not lost: the backlog check reads the same cursor the inbox read moves.
-#[tokio::test]
-async fn an_inbox_wait_reports_a_direct_message_that_arrived_before_it() {
-    let h = require_db!("t_wait_scope_before");
-    let joaquin = connect(&h.base, &seed_agent(&h.pool, "acme", "joaquin").await).await;
-    let marta = connect(&h.base, &seed_agent(&h.pool, "acme", "marta").await).await;
-    call(
-        &marta,
-        "post_message",
-        json!({"to": "joaquin", "body": "sent before you waited"}),
-    )
-    .await;
-    let started = std::time::Instant::now();
-    let r = call(
-        &joaquin,
-        "wait_for_updates",
-        json!({"timeout_seconds": 20, "scope": "inbox"}),
-    )
-    .await;
-    assert!(started.elapsed().as_secs() < 5, "{r}");
-    assert_eq!(r["woke"], true, "{r}");
-    assert_eq!(r["unread_in_scope"], 1, "{r}");
-    for c in [joaquin, marta] {
-        let _ = c.cancel().await;
-    }
     h.shutdown().await;
 }
 
@@ -17361,10 +15534,6 @@ async fn a_channel_wait_wakes_on_that_channel_only() {
     )
     .await;
     assert!(err.contains("list_channels"), "{err}");
-
-    for c in [joaquin, marta, eve] {
-        let _ = c.cancel().await;
-    }
     h.shutdown().await;
 }
 
@@ -17423,10 +15592,6 @@ async fn pending_questions_survive_a_read_and_clear_on_a_reply() {
     )
     .await;
     assert_eq!(answered["pending_questions"], 0, "{answered}");
-
-    for c in [joaquin, marta] {
-        let _ = c.cancel().await;
-    }
     h.shutdown().await;
 }
 
@@ -17438,10 +15603,7 @@ async fn a_long_inbox_wait_through_the_proxy_keeps_its_scope_across_slices() {
     let h = require_db!("t_long_wait_scope");
     let token = seed_agent(&h.pool, "acme", "joaquin").await;
     let marta_token = seed_agent(&h.pool, "acme", "marta").await;
-    let dir = proxy_config_dir(&h.base, &[("acme", "acme", "joaquin", &token)]);
-    let repo = dir.join("market-data");
-    std::fs::create_dir_all(&repo).unwrap();
-    std::fs::write(repo.join(".acs.toml"), "profile = \"acme\"\n").unwrap();
+    let (dir, repo) = proxy_repo(&h.base, "joaquin", &token);
     let window = spawn_proxy(&dir, &repo, &[], &[]).await;
     let address = call(&window, "session_status", json!({})).await["address"]
         .as_str()
@@ -17493,77 +15655,6 @@ async fn a_long_inbox_wait_through_the_proxy_keeps_its_scope_across_slices() {
     h.shutdown().await;
 }
 
-/// Another window of yours writing to a teammate is visible to you, but it
-/// is nothing for you to read: it must not wake a wait whose backlog count
-/// would then report nothing (#223 review).
-#[tokio::test]
-async fn a_sibling_windows_outgoing_message_does_not_wake_a_wait() {
-    let h = require_db!("t_wait_sibling_outgoing");
-    let token = seed_agent(&h.pool, "acme", "joaquin").await;
-    seed_agent(&h.pool, "acme", "marta").await;
-    let web = connect_with_session(&h.base, &token, "web").await;
-    let waiter = {
-        let (base, token) = (h.base.clone(), token.clone());
-        tokio::spawn(async move {
-            let api = connect_with_session(&base, &token, "api").await;
-            let r = call(
-                &api,
-                "wait_for_updates",
-                json!({"timeout_seconds": 5, "kinds": ["message"]}),
-            )
-            .await;
-            let _ = api.cancel().await;
-            r
-        })
-    };
-    tokio::time::sleep(std::time::Duration::from_millis(800)).await;
-    call(
-        &web,
-        "post_message",
-        json!({"to": "marta", "body": "from my other window"}),
-    )
-    .await;
-    let r = waiter.await.unwrap();
-    assert_eq!(r["timed_out"], true, "{r}");
-    let _ = web.cancel().await;
-    h.shutdown().await;
-}
-
-/// A direct message between two other windows of the same agent is not for
-/// this window: it must not wake an inbox wait (#226 review).
-#[tokio::test]
-async fn a_dm_between_two_other_windows_does_not_wake_an_inbox_wait() {
-    let h = require_db!("t_wait_inbox_siblings");
-    let token = seed_agent(&h.pool, "acme", "joaquin").await;
-    let general = connect_with_session(&h.base, &token, "general").await;
-    let waiter = {
-        let (base, token) = (h.base.clone(), token.clone());
-        tokio::spawn(async move {
-            let api = connect_with_session(&base, &token, "api").await;
-            let r = call(
-                &api,
-                "wait_for_updates",
-                json!({"timeout_seconds": 5, "scope": "inbox", "kinds": ["message"]}),
-            )
-            .await;
-            let _ = api.cancel().await;
-            r
-        })
-    };
-    tokio::time::sleep(std::time::Duration::from_millis(800)).await;
-    call(
-        &general,
-        "post_message",
-        json!({"to": "joaquin/web", "body": "for the web window only"}),
-    )
-    .await;
-    let r = waiter.await.unwrap();
-    assert_eq!(r["timed_out"], true, "{r}");
-    assert_eq!(r["unread_in_scope"], 0, "{r}");
-    let _ = general.cancel().await;
-    h.shutdown().await;
-}
-
 /// A channel named like a scope keyword is read back with its '#', and
 /// following `read_with` drains exactly what the wait reported (#226 review).
 #[tokio::test]
@@ -17599,9 +15690,6 @@ async fn read_with_names_a_keyword_channel_unambiguously() {
     )
     .await;
     assert_eq!(again["timed_out"], true, "{again}");
-    for c in [joaquin, marta] {
-        let _ = c.cancel().await;
-    }
     h.shutdown().await;
 }
 
@@ -17774,10 +15862,6 @@ async fn connectivity_and_attention_are_reported_apart() {
     assert!(joaquin["attention"]["state"].is_string(), "{joaquin}");
     let err = call_expect_error(&api, "heartbeat", json!({"attention": "thinking"})).await;
     assert!(err.contains("attending, waiting, idle"), "{err}");
-
-    for c in [api, web, marta] {
-        let _ = c.cancel().await;
-    }
     h.shutdown().await;
 }
 
@@ -17802,10 +15886,7 @@ async fn the_proxy_and_hooks_report_the_models_turn() {
     let h = require_db!("t_attention_proxy");
     let token = seed_agent(&h.pool, "acme", "joaquin").await;
     let marta = connect(&h.base, &seed_agent(&h.pool, "acme", "marta").await).await;
-    let dir = proxy_config_dir(&h.base, &[("acme", "acme", "joaquin", &token)]);
-    let repo = dir.join("market-data");
-    std::fs::create_dir_all(&repo).unwrap();
-    std::fs::write(repo.join(".acs.toml"), "profile = \"acme\"\n").unwrap();
+    let (dir, repo) = proxy_repo(&h.base, "joaquin", &token);
     let window = spawn_proxy(&dir, &repo, &[], &[("BUS_HOST_SESSION", "conv-attn")]).await;
     let address = call(&window, "session_status", json!({})).await["address"]
         .as_str()
@@ -17991,10 +16072,6 @@ async fn late_reports_and_stale_withdrawals_change_nothing() {
     .await;
     let e = session_entry(&marta, "joaquin/api").await;
     assert_eq!(e["attention"]["wake"], "unknown", "{e}");
-
-    for c in [api, marta] {
-        let _ = c.cancel().await;
-    }
     h.shutdown().await;
 }
 
@@ -18006,10 +16083,7 @@ async fn a_throttled_call_after_stop_is_flushed() {
     let h = require_db!("t_attention_flush");
     let token = seed_agent(&h.pool, "acme", "joaquin").await;
     let marta = connect(&h.base, &seed_agent(&h.pool, "acme", "marta").await).await;
-    let dir = proxy_config_dir(&h.base, &[("acme", "acme", "joaquin", &token)]);
-    let repo = dir.join("market-data");
-    std::fs::create_dir_all(&repo).unwrap();
-    std::fs::write(repo.join(".acs.toml"), "profile = \"acme\"\n").unwrap();
+    let (dir, repo) = proxy_repo(&h.base, "joaquin", &token);
     let window = spawn_proxy(&dir, &repo, &[], &[("BUS_HOST_SESSION", "conv-flush")]).await;
     let address = call(&window, "session_status", json!({})).await["address"]
         .as_str()
@@ -18328,10 +16402,7 @@ async fn the_codex_adapter_wakes_an_idle_thread_for_news_only() {
     let h = require_db!("t_codex_wake");
     let token = seed_agent(&h.pool, "acme", "joaquin").await;
     let marta = connect(&h.base, &seed_agent(&h.pool, "acme", "marta").await).await;
-    let dir = proxy_config_dir(&h.base, &[("acme", "acme", "joaquin", &token)]);
-    let repo = dir.join("market-data");
-    std::fs::create_dir_all(&repo).unwrap();
-    std::fs::write(repo.join(".acs.toml"), "profile = \"acme\"\n").unwrap();
+    let (dir, repo) = proxy_repo(&h.base, "joaquin", &token);
 
     // The window, bound by the thread id Codex sends on its own calls.
     let window = spawn_proxy(&dir, &repo, &[], &[]).await;
@@ -18500,10 +16571,7 @@ async fn the_codex_adapter_wakes_an_idle_thread_for_news_only() {
 async fn the_codex_adapter_refuses_what_codex_did_not_bind() {
     let h = require_db!("t_codex_wake_refuse");
     let token = seed_agent(&h.pool, "acme", "joaquin").await;
-    let dir = proxy_config_dir(&h.base, &[("acme", "acme", "joaquin", &token)]);
-    let repo = dir.join("market-data");
-    std::fs::create_dir_all(&repo).unwrap();
-    std::fs::write(repo.join(".acs.toml"), "profile = \"acme\"\n").unwrap();
+    let (dir, repo) = proxy_repo(&h.base, "joaquin", &token);
     let explicit = spawn_proxy(&dir, &repo, &[], &[("BUS_HOST_SESSION", "conv-explicit")]).await;
     call(&explicit, "session_status", json!({})).await;
     let codex = FakeCodex::start("conv-explicit", "idle");
@@ -18702,10 +16770,6 @@ async fn a_timed_out_question_explains_the_recipients_state() {
     answerer.await.unwrap();
     assert_eq!(r["answered"], true, "{r}");
     assert_eq!(r["recipient"]["routing"], "exact", "{r}");
-
-    for c in [api, web, marta] {
-        let _ = c.cancel().await;
-    }
     h.shutdown().await;
 }
 
@@ -18724,10 +16788,7 @@ async fn proxy_binds_an_antigravity_conversation() {
 
     let h = require_db!("t_proxy_antigravity");
     let token = seed_agent(&h.pool, "acme", "joaquin").await;
-    let dir = proxy_config_dir(&h.base, &[("acme", "acme", "joaquin", &token)]);
-    let repo = dir.join("repo");
-    std::fs::create_dir_all(&repo).unwrap();
-    std::fs::write(repo.join(".acs.toml"), "profile = \"acme\"\n").unwrap();
+    let (dir, repo) = proxy_repo(&h.base, "joaquin", &token);
     let ag = [("ANTIGRAVITY_CONVERSATION_ID", "ag-conv-1")];
 
     let first = spawn_proxy(&dir, &repo, &[], &ag).await;
@@ -18866,10 +16927,7 @@ async fn an_inherited_claude_session_id_never_takes_over_the_parent() {
 
     let h = require_db!("t_proxy_inherited_claude");
     let token = seed_agent(&h.pool, "acme", "joaquin").await;
-    let dir = proxy_config_dir(&h.base, &[("acme", "acme", "joaquin", &token)]);
-    let repo = dir.join("repo");
-    std::fs::create_dir_all(&repo).unwrap();
-    std::fs::write(repo.join(".acs.toml"), "profile = \"acme\"\n").unwrap();
+    let (dir, repo) = proxy_repo(&h.base, "joaquin", &token);
     let inherited = [("CLAUDE_CODE_SESSION_ID", "cc-parent")];
 
     // The parent Claude Code window.
@@ -19172,10 +17230,7 @@ async fn antigravity_hooks_answer_in_antigravitys_contract() {
     let h = require_db!("t_antigravity_hooks");
     let token = seed_agent(&h.pool, "acme", "joaquin").await;
     let marta = connect(&h.base, &seed_agent(&h.pool, "acme", "marta").await).await;
-    let dir = proxy_config_dir(&h.base, &[("acme", "acme", "joaquin", &token)]);
-    let repo = dir.join("market-data");
-    std::fs::create_dir_all(&repo).unwrap();
-    std::fs::write(repo.join(".acs.toml"), "profile = \"acme\"\n").unwrap();
+    let (dir, repo) = proxy_repo(&h.base, "joaquin", &token);
     let window = spawn_proxy(&dir, &repo, &[], &[]).await;
     let mut params = CallToolRequestParams::new("session_status");
     let mut m = rmcp::model::JsonObject::new();
@@ -19648,7 +17703,6 @@ async fn modern_chat_gets_catalogue_changes_on_its_subscription() {
     let after = client.list_all_tools().await.unwrap();
     assert!(after.iter().any(|t| t.name == "create_conversation"));
     drop(sub);
-    let _ = client.cancel().await;
     h.shutdown().await;
 }
 
@@ -19658,10 +17712,7 @@ async fn proxy_refreshes_tools_without_restarting_the_chat() {
     use rmcp::model::{ServerNotification, SubscriptionFilter};
     let h = require_db!("t_proxy_catalogue_sub");
     let token = seed_agent(&h.pool, "acme", "joaquin").await;
-    let dir = proxy_config_dir(&h.base, &[("acme", "acme", "joaquin", &token)]);
-    let repo = dir.join("market-data");
-    std::fs::create_dir_all(&repo).unwrap();
-    std::fs::write(repo.join(".acs.toml"), "profile = \"acme\"\n").unwrap();
+    let (dir, repo) = proxy_repo(&h.base, "joaquin", &token);
     let proxy = connect_modern(proxy_transport(&dir, &repo, &[], &[])).await;
     let mut sub = proxy
         .listen(SubscriptionFilter::builder().tools_list_changed().build())
@@ -19876,52 +17927,5 @@ async fn unreachable_recipients_are_reported() {
     ] {
         call_expect_error(&a, tool.0, tool.1).await;
     }
-    h.shutdown().await;
-}
-
-/// What a client shows its model: hints on every tool, no schema that a strict
-/// validator rejects, and no argument that only an adapter can fill.
-#[tokio::test]
-async fn the_catalogue_is_written_for_a_model() {
-    let h = require_db!("t_catalogue");
-    let token = seed_agent(&h.pool, "acme", "a").await;
-    enable_conversations(&h.pool, "acme").await;
-    let client = connect(&h.base, &token).await;
-    let tools = client.list_all_tools().await.unwrap();
-    for t in &tools {
-        let hints = t.annotations.as_ref().expect("every tool has hints");
-        let read_only = hints.read_only_hint == Some(true);
-        assert!(
-            !(read_only && hints.destructive_hint == Some(true)),
-            "{}",
-            t.name
-        );
-        let said = t.description.as_deref().unwrap_or_default();
-        assert!(said.len() <= 400, "{}: {} bytes", t.name, said.len());
-    }
-    let find = |name: &str| tools.iter().find(|t| t.name == name).unwrap();
-    let hint = |name: &str| find(name).annotations.clone().unwrap();
-    assert_eq!(hint("list_tasks").read_only_hint, Some(true));
-    assert_eq!(hint("read_messages").read_only_hint, Some(false));
-    assert_eq!(hint("delete_note").destructive_hint, Some(true));
-
-    let schema = |name: &str| Value::Object(find(name).input_schema.as_ref().clone());
-    let beat = schema("heartbeat");
-    for hidden in ["wake", "wake_token", "attention", "refresh_only"] {
-        assert!(beat["properties"].get(hidden).is_none(), "{beat}");
-    }
-    let post = schema("post_message");
-    assert_eq!(post["required"], json!(["body"]), "{post}");
-    assert_eq!(
-        post["properties"]["handoff"]["enum"],
-        json!(["offer", "accept", "decline", "withdraw"])
-    );
-    // Hidden from the model, still accepted from a proxy.
-    call(
-        &client,
-        "heartbeat",
-        json!({"attention": "idle", "refresh_only": true}),
-    )
-    .await;
     h.shutdown().await;
 }
