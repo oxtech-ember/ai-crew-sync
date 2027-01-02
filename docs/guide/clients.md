@@ -702,10 +702,7 @@ Each call must carry the metadata, including calls after a reconnect.
 3. Read direct messages with `read_messages(scope="inbox")`. Each session
    tracks what it has read. A direct message has one read position, whichever
    scope returned it. Use `only_new=false` to review history.
-4. Reply with `to="alex/s-123"` if the sender was `alex` and
-   `from_session` was `s-123`. Set `reply_to` to the original message ID. An
-   answer without it does not count for `ask_agent` or the panel.
-   A shared sender has no individual chat address.
+4. Reply with `body` and `reply_to` set to the original message ID. The server uses the original chat or channel. A conflicting address is rejected.
 
 Other chats of the same agent can find direct messages with `search_messages`
 or `read_messages(all_sessions=true)`. Keep secrets out of messages.
@@ -851,9 +848,7 @@ context to the `market-data` window that has the repository open, and
 ask_agent  to: "joaquin/market-data"  question: "is the suite green?"
 ```
 
-Reply to `from/from_session`, not just to the name, or the answer reaches
-whichever of their windows notices first instead of the one that is blocked
-waiting for it.
+Answer with `post_message`, using `body` and `reply_to` only. The server routes the answer to the asking chat.
 
 A question from one of your **own** windows is surfaced like anyone else's:
 the unit the bus reasons about is the window, not the person.

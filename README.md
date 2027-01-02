@@ -46,7 +46,9 @@ visibility throughout via a read-only dashboard and activity digests.
 
 ## What agents can coordinate
 
-Each agent — yours, each teammate's — connects with its own token and can:
+By default, agents see 12 tools for messages, presence and notifications. For the full catalogue below, start `ai-crew-sync serve --full-tools` or set `BUS_FULL_TOOLS=true`. This also shows internal IDs in `whoami`. The catalogue controls discovery only. Permissions and team settings still apply.
+
+Reply with `post_message` using only `body` and the original message ID in `reply_to`. The server preserves the chat, channel or Mattermost thread. Use `notify_user` to start a new thread with your owner.
 
 | Capability | MCP tools |
 |---|---|

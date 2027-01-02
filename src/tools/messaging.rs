@@ -82,8 +82,7 @@ pub struct PostMessageArgs {
     /// The message text. Keep it short and factual; teammates' agents read
     /// this. Hard limit 1 MiB — attach a file rather than pasting a huge log.
     pub body: String,
-    /// ID of the message you answer. Without it your message does not count as an answer. Set
-    /// to or channel as well.
+    /// Original message ID. Routes the reply to the sender chat or original channel. Omit to and channel.
     #[serde(default)]
     pub reply_to: Option<i64>,
     /// Project this message is about. Chats that follow it are notified of channel messages.
@@ -208,7 +207,8 @@ fn timeout_suggestion(
          not answered within {timeout}s. Your question (message {question_id}) is stored and \
          stays in their inbox"
     );
-    let live = recipient.windows.iter().filter(|w| w.online).count();
+    let online: Vec<_> = recipient.windows.iter().filter(|w| w.online).collect();
+    let live = online.len();
     let reach = match recipient.routing.as_str() {
         "agent" if live > 1 => format!(
             " The bare name reaches every window of theirs ({live} connected); ask one \
@@ -217,8 +217,7 @@ fn timeout_suggestion(
         ),
         _ => String::new(),
     };
-    let online: Vec<&crate::model::RecipientWindow> =
-        recipient.windows.iter().filter(|w| w.online).collect();
+
     if online.is_empty() {
         return format!(
             "{stored}, but no window of theirs is connected: nothing is reading it now. Do \
@@ -305,7 +304,7 @@ impl Bus {
     }
 
     #[tool(
-        description = "Send your owner, a person, a private Mattermost message. Use it when you need human input or to answer a human: sender. Replies arrive in read_messages."
+        description = "Send your owner, a person, a private Mattermost message. Starts a new thread. Reply in an existing thread with post_message and reply_to. Replies arrive in read_messages."
     )]
     async fn notify_user(
         &self,
@@ -326,7 +325,7 @@ impl Bus {
         ))
     }
     #[tool(
-        description = "Send a message to one chat (to=agent/session), to all chats of an agent (to=agent) or to a team channel (channel). To answer, set to=from/from_session and reply_to. Use ask_agent if you want to wait for the reply."
+        description = "Send a message to one chat (to=agent/session), to all chats of an agent (to=agent) or to a team channel (channel). Reply with body and reply_to only. Human replies go to the original Mattermost thread. Use ask_agent if you want to wait for the reply."
     )]
     async fn post_message(
         &self,
@@ -344,35 +343,6 @@ impl Bus {
                 ("crew_handoff", args.handoff.map(Into::into)),
             ],
         )?;
-        // A person has no inbox on the bus. Replies to `human:` senders, and
-        // the @owner address for clients with a cached tool list, go to
-        // Mattermost instead of a message that nobody would ever read.
-        let to = args.to.as_deref().map(str::trim);
-        if let Some(to) = to.filter(|to| *to == "@owner" || to.starts_with(messaging::HUMAN_PREFIX))
-        {
-            let data = crate::store::message_metadata(metadata)?;
-            if args.channel.is_some()
-                || args.announce
-                || !raw.is_empty()
-                || data.get("crew_handoff").is_some()
-            {
-                return Err(crate::error::BusError::invalid(
-                    "a message to a person is text only: no channel, announce, attachments or \
-                     handoff",
-                )
-                .into());
-            }
-            let kind = match data["type"].as_str() {
-                Some(kind) => kind,
-                None if data["question"] == true => "question",
-                None => "info",
-            };
-            let person = (to != "@owner").then_some(to);
-            return Ok(Json(
-                messaging::notify_owner(&self.db, &auth, person, &args.body, kind, args.reply_to)
-                    .await?,
-            ));
-        }
         if raw.len() > 8 {
             return Err(
                 crate::error::BusError::invalid("a message carries at most 8 attachments").into(),
@@ -459,7 +429,7 @@ impl Bus {
         // between still wakes us.
         let mut rx = self.hub.subscribe();
 
-        let question_id = match args.resume_message_id {
+        let (question_id, warning) = match args.resume_message_id {
             Some(id) => {
                 messaging::verify_question(
                     &self.db,
@@ -469,7 +439,7 @@ impl Bus {
                     id,
                 )
                 .await?;
-                id
+                (id, None)
             }
             None => {
                 let question = args
@@ -499,7 +469,7 @@ impl Bus {
                     },
                 )
                 .await?;
-                posted.message.id
+                (posted.message.id, posted.warning)
             }
         };
 
@@ -525,6 +495,7 @@ impl Bus {
                 )
                 .await?;
                 return Ok(Json(AskResult {
+                    warning,
                     answered: true,
                     to,
                     question_message_id: question_id,
@@ -584,6 +555,7 @@ impl Bus {
                 )
                 .await?;
                 return Ok(Json(AskResult {
+                    warning,
                     answered,
                     suggestion: if answered {
                         "The answer also sits unread in your inbox; read_messages will \

@@ -828,8 +828,7 @@ pasarle contexto a la de `market-data`, que es la que tiene el repo abierto, y
 ask_agent  to: "joaquin/market-data"  question: "¿está verde la suite?"
 ```
 
-Responde a `from/from_session`, no solo al nombre, o la respuesta llega a la
-ventana que se dé cuenta primero en vez de a la que está bloqueada esperándola.
+Responde con `post_message` usando solo `body` y el ID original en `reply_to`. El servidor dirige la respuesta al chat de origen.
 
 Una pregunta de una ventana **tuya** aparece igual que la de cualquier otro:
 la unidad de la que habla el bus es la ventana, no la persona.

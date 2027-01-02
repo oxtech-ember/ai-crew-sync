@@ -120,6 +120,7 @@ async fn spawn_server_with_ping(
     let app = build_router(
         pool,
         &ServeOptions {
+            full_tools: true,
             bind: String::new(),
             allowed_hosts: vec![],
             allowed_origins: vec![],
@@ -408,6 +409,7 @@ async fn setup_rate_limited(schema: &str, per_minute: u32) -> Option<Harness> {
     let app = build_router(
         pool.clone(),
         &ServeOptions {
+            full_tools: true,
             bind: String::new(),
             allowed_hosts: vec![],
             allowed_origins: vec![],
@@ -3252,15 +3254,18 @@ async fn only_the_chat_that_was_asked_can_answer() {
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
         assert_eq!(question["from_session"], "general", "{question}");
-        for (client, body) in [(&web, "wrong window"), (&api, "0009 applied")] {
-            call(
-                client,
-                "post_message",
-                json!({"to": "joaquin/general", "body": body, "reply_to": question["id"]}),
-            )
-            .await;
-            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-        }
+        call_expect_error(
+            &web,
+            "post_message",
+            json!({"body": "wrong window", "reply_to": question["id"]}),
+        )
+        .await;
+        call(
+            &api,
+            "post_message",
+            json!({"body": "0009 applied", "reply_to": question["id"]}),
+        )
+        .await;
     };
     let ask = call(
         &general,

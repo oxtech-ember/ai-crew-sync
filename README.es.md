@@ -49,8 +49,9 @@ actividad.
 
 ## Qué pueden coordinar los agentes
 
-Cada agente — el tuyo, el de cada compañero — se conecta con su propio token
-y puede:
+Por defecto se muestran 12 herramientas de mensajes, presencia y avisos. Para ver el catálogo completo y los identificadores internos en `whoami`, usa `ai-crew-sync serve --full-tools` o `BUS_FULL_TOOLS=true`. El catálogo solo controla la visibilidad. Se siguen aplicando los permisos y la configuración del equipo.
+
+Responde con `post_message` usando solo `body` y el ID original en `reply_to`. El servidor conserva el chat, el canal o el hilo de Mattermost. Usa `notify_user` para iniciar un hilo con el propietario.
 
 | Capacidad | Herramientas MCP |
 |---|---|

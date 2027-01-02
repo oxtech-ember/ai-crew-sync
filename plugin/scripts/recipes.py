@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate host files from the host-neutral recipes.
+"""Generate host files from recipes and src/tools/instructions.md.
 
     recipes.py generate   # write the generated files below from recipes/<name>.md
     recipes.py check      # exit 1 if any generated file differs from disk
@@ -71,7 +71,20 @@ def main(mode):
         r for r in sorted(glob.glob(os.path.join(RECIPES, "*.md")))
         if os.path.basename(r) != "README.md"
     ]
-    wanted = {}
+    # Keep the server and client startup instructions in sync.
+    common = open(os.path.join(ROOT, "src/tools/instructions.md")).read().strip()
+    skill = os.path.join(ROOT, "plugin/skills/ai-crew-sync/SKILL.md")
+    text = open(skill).read()
+    start = text.index("## Start or resume")
+    end = text.index("## Ask", start)
+    wanted = {
+        skill: text[:start] + "## Start or resume\n\n" + common + "\n\n" + text[end:],
+        os.path.join(ROOT, "examples/CLAUDE.md-snippet.md"): (
+            "# Snippet for your repo's CLAUDE.md\n\n"
+            "Copy this section into your project instructions.\n\n"
+            "```markdown\n## Team bus (ai-crew-sync)\n\n" + common + "\n```\n"
+        ),
+    }
     for recipe in recipes:
         name = os.path.basename(recipe)[:-3]
         wanted[os.path.join(COMMANDS, f"{name}.md")] = render(recipe)

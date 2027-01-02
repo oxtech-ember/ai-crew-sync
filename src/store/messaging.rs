@@ -288,7 +288,7 @@ pub struct PostInput {
 pub async fn post_message(
     pool: &PgPool,
     auth: &AuthCtx,
-    input: PostInput,
+    mut input: PostInput,
 ) -> BusResult<PostMessageResult> {
     let body = input.body.trim().to_owned();
     if body.is_empty() {
@@ -316,7 +316,40 @@ pub async fn post_message(
         ));
     }
 
-    let metadata = super::message_metadata(input.metadata)?;
+    let metadata = super::message_metadata(input.metadata.take())?;
+    if let Some(id) = input.reply_to {
+        route_reply(
+            pool,
+            auth,
+            &mut input,
+            id,
+            metadata["crew_handoff"] == "withdraw",
+        )
+        .await?;
+    }
+    if let Some(to) = input
+        .to
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| v.starts_with(HUMAN_PREFIX))
+    {
+        if input.channel.is_some()
+            || input.announce
+            || !input.attachments.is_empty()
+            || metadata.get("crew_handoff").is_some()
+        {
+            return Err(BusError::invalid("Human replies are text only"));
+        }
+        let id = input
+            .reply_to
+            .ok_or_else(|| BusError::invalid("Use notify_user for a new Mattermost thread"))?;
+        let kind = if metadata["question"] == true {
+            "question"
+        } else {
+            "info"
+        };
+        return notify_owner(pool, auth, Some(to), &body, kind, Some(id)).await;
+    }
     let mut warning = None;
 
     let (channel_id, recipient_id, recipient_session, delivered_to) = match (
@@ -410,11 +443,6 @@ pub async fn post_message(
         }
     };
 
-    // A reply must point at a message in the same team.
-    if let Some(reply_to) = input.reply_to {
-        require_message(pool, auth, reply_to).await?;
-    }
-
     // Message + attachments commit together, so the NOTIFY that wakes
     // teammates only fires once everything is readable.
     let mut tx = pool.begin().await?;
@@ -468,16 +496,54 @@ pub async fn post_message(
     })
 }
 
-async fn require_message(pool: &PgPool, auth: &AuthCtx, id: i64) -> BusResult<()> {
-    let exists: bool =
-        sqlx::query_scalar("SELECT EXISTS(SELECT FROM messages WHERE id = $1 AND team_id = $2)")
-            .bind(id)
-            .bind(auth.team_id)
-            .fetch_one(pool)
-            .await?;
-    exists
-        .then_some(())
-        .ok_or_else(|| BusError::not_found(format!("message {id}")))
+/// Resolve before any default channel lookup. A private reply must never widen its audience.
+async fn route_reply(
+    pool: &PgPool,
+    auth: &AuthCtx,
+    input: &mut PostInput,
+    id: i64,
+    withdraw: bool,
+) -> BusResult<()> {
+    let (channel, name, session): (Option<String>, String, Option<String>) = sqlx::query_as(
+        "SELECT c.name, CASE WHEN $5 THEN r.name ELSE s.name END,
+                CASE WHEN $5 THEN m.recipient_session ELSE m.sender_session END
+         FROM messages m JOIN agents s ON s.id=m.sender_agent_id
+         LEFT JOIN agents r ON r.id=m.recipient_agent_id
+         LEFT JOIN channels c ON c.id=m.channel_id
+         WHERE m.id=$1 AND m.team_id=$2 AND
+         CASE WHEN $5 THEN m.channel_id IS NULL AND m.sender_agent_id=$3 AND coalesce(m.sender_session,'')=$4
+              ELSE m.channel_id IS NOT NULL OR (m.recipient_agent_id=$3 AND (m.recipient_session IS NULL OR m.recipient_session=$4)) END",
+    )
+    .bind(id)
+    .bind(auth.team_id)
+    .bind(auth.agent_id)
+    .bind(&auth.session)
+    .bind(withdraw)
+    .fetch_optional(pool)
+    .await?
+    .ok_or_else(|| BusError::invalid("No matching message for this chat and reply_to"))?;
+    if let Some(channel) = channel {
+        if input.to.is_some()
+            || input
+                .channel
+                .as_deref()
+                .is_some_and(|c| normalize_channel(c) != channel)
+        {
+            return Err(BusError::invalid(
+                "Reply in the original channel or start a new message",
+            ));
+        }
+        input.channel = Some(channel);
+    } else {
+        let address = session.map_or_else(|| name.clone(), |label| format!("{name}/{label}"));
+        if input.channel.is_some() || input.to.as_deref().is_some_and(|t| t.trim() != address) {
+            return Err(BusError::invalid(
+                "Private reply destination mismatch. Send just body and reply_to",
+            ));
+        }
+        input.to = Some(address);
+    }
+    Ok(())
 }
 
 /// Resolve a recipient that can still read. Withdrawing an offer must work
@@ -1146,9 +1212,7 @@ pub async fn notify_owner(
             "A named chat and 1–12000 bytes of text are required",
         ));
     }
-    if let Some(id) = reply_to {
-        require_message(pool, auth, id).await?;
-    }
+
     let project = super::presence::labels_of(pool, auth)
         .await?
         .0
@@ -1180,21 +1244,28 @@ pub async fn notify_owner(
         .bind(id)
         .fetch_one(&mut *tx)
         .await?;
-    let root = bot
-        .send(
-            &channel,
-            &format!(
-                "**{label} · {}{}**\n`{}/{}`\n\n{body}\n\n_Ответьте в ветке этого сообщения._",
-                auth.team_slug, project, auth.agent_name, auth.session
-            ),
-        )
-        .await?;
-    sqlx::query("INSERT INTO mm_threads(root,link_id,question) VALUES($1,$2,$3)")
-        .bind(root)
-        .bind(link)
-        .bind(id)
-        .execute(&mut *tx)
-        .await?;
+    // Replies reuse the route created by notify_user. Never reopen an unlinked thread.
+    let root: Option<String> = if let Some(parent) = reply_to {
+        Some(sqlx::query_scalar("SELECT t.root FROM mm_threads t JOIN messages m ON m.reply_to=t.question
+          WHERE t.link_id=$1 AND m.id=$2 AND m.mm_post IS NOT NULL AND m.recipient_agent_id=$3 AND m.recipient_session=$4")
+          .bind(link).bind(parent).bind(auth.agent_id).bind(&auth.session).fetch_optional(&mut *tx).await?
+          .ok_or_else(||BusError::invalid("Mattermost thread no longer linked"))?)
+    } else {
+        None
+    };
+    let text = format!(
+        "**{label} · {}{}**\n`{}/{}`\n\n{body}\n\n_Ответьте в ветке этого сообщения._",
+        auth.team_slug, project, auth.agent_name, auth.session
+    );
+    let post = bot.send(&channel, &text, root.as_deref()).await?;
+    if root.is_none() {
+        sqlx::query("INSERT INTO mm_threads(root,link_id,question) VALUES($1,$2,$3)")
+            .bind(post)
+            .bind(link)
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+    }
     tx.commit().await?;
     Ok(PostMessageResult {
         message: row.into(),

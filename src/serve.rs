@@ -17,6 +17,7 @@ use tower_http::{limit::RequestBodyLimitLayer, trace::TraceLayer};
 use crate::{auth, dashboard, events::EventHub, tools::Bus, webhooks};
 
 pub struct ServeOptions {
+    pub full_tools: bool,
     pub bind: String,
     /// Hostnames accepted in the `Host` header. Empty disables the check, which
     /// is what you want behind a proxy that already validates it.
@@ -417,7 +418,8 @@ pub fn build_router(pool: PgPool, opts: &ServeOptions, ct: CancellationToken) ->
     let mcp: StreamableHttpService<Bus, LocalSessionManager> = StreamableHttpService::new(
         {
             // Clone one bus per request so refresh hints share a bounded cache.
-            let bus = Bus::with_backends(pool.clone(), hub.clone(), backends.clone());
+            let mut bus = Bus::with_backends(pool.clone(), hub.clone(), backends.clone());
+            bus.full_tools = opts.full_tools;
             move || Ok(bus.clone())
         },
         Default::default(),

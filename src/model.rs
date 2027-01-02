@@ -64,8 +64,10 @@ pub struct WhoAmI {
     pub diagnostics: Option<RequestDiagnostics>,
     /// Your agent handle. Other agents address you by this name.
     pub agent: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub agent_id: String,
     pub team: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub team_id: String,
     /// Chat label used for messages, presence, claims and locks. Null means shared.
     pub session: Option<String>,
@@ -287,8 +289,7 @@ pub struct ChannelList {
 pub struct MessageInfo {
     pub id: i64,
     pub from: String,
-    /// Sender chat label. For a direct reply use from/from_session when set. Null means
-    /// shared.
+    /// Sender chat label. Null means shared. Use reply_to to answer.
     pub from_session: Option<String>,
     /// True when a channel message alerts listeners across all channels.
     pub announce: bool,
@@ -519,13 +520,11 @@ pub struct WaitResult {
     /// would drain (your own session's messages excluded).
     pub unread_in_scope: i64,
     /// The read that consumes what this wait reported, e.g.
-    /// `read_messages {"scope": "inbox"}`. Reading another scope leaves this
-    /// one's backlog unread, and the next wait reports it again.
+    /// `read_messages {"scope": "inbox"}`. Direct messages share a read position across inbox and all for the same chat view.
     pub read_with: String,
     /// Questions addressed to this session (or to you) in the last 24 hours
     /// that you have not answered yet. Reading a question does not answer
-    /// it; replying with post_message (`to` the asker, `reply_to` the
-    /// question id) does. Reported, never a reason to wake by itself.
+    /// it. Reply with post_message and reply_to set to the question ID.
     pub pending_questions: i64,
 }
 
@@ -538,8 +537,10 @@ pub struct AskResult {
     /// Id of the question message. On timeout, pass it back as
     /// `resume_message_id` to keep waiting without re-sending the question.
     pub question_message_id: i64,
-    /// The answer: their reply to the question, or failing that their first
-    /// direct message to you after it.
+    /// Address warning from the initial send, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
+    /// The linked answer from the requested agent or chat.
     pub answer: Option<MessageInfo>,
     /// What to do next.
     pub suggestion: String,

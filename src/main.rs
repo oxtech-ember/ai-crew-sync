@@ -113,6 +113,9 @@ enum Command {
 
 #[derive(Args)]
 struct ServeArgs {
+    /// Advertise the extended MCP catalogue and include identity details in whoami.
+    #[arg(long, env = "BUS_FULL_TOOLS")]
+    full_tools: bool,
     /// Address to bind.
     #[arg(long, env = "BUS_BIND", default_value = "0.0.0.0:8787")]
     bind: String,
@@ -991,6 +994,7 @@ async fn dispatch(command: Command, pool: sqlx::PgPool) -> anyhow::Result<()> {
             serve::run(
                 pool,
                 serve::ServeOptions {
+                    full_tools: args.full_tools,
                     bind: args.bind,
                     allowed_hosts,
                     allowed_origins: split_csv(&args.allowed_origins),

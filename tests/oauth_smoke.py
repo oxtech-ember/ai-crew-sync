@@ -60,13 +60,13 @@ def initialize(token):
         "clientInfo": {"name": client_name, "version": "1"}
     })
     assert info["capabilities"]["tools"]["listChanged"] is True
-    assert "serverInfo" in info and "from/from_session" in info["instructions"]
+    assert "serverInfo" in info and "reply_to" in info["instructions"]
 
 
 def check_tool_help(token):
     tools = {t["name"]: t for t in mcp_result(token, "tools/list", {})["tools"]}
     assert "register_session" not in tools  # callable, not offered to a model
-    assert len(tools) >= 30 and all(t["description"].strip() for t in tools.values())
+    assert (len(tools) == 12 or len(tools) >= 30) and all(t["description"].strip() for t in tools.values())
     assert "agent/session" in tools["post_message"]["description"]
     assert "all its chats" in tools["search_messages"]["description"]
     assert "other chats" in tools["read_messages"]["inputSchema"]["properties"]["all_sessions"]["description"]
@@ -147,20 +147,20 @@ def check_diagnostics(token):
 def chat_sessions(token):
     first = whoami(token, {"threadId": "conversation-one"})
     second = whoami(token, {"threadId": "conversation-two"})
-    assert first["agent_id"] == second["agent_id"]
-    assert first["thread_id_present"] and first["session_source"] == "threadId"
+    assert first["agent"] == second["agent"]
+    assert first.get("thread_id_present", True) and first["session_source"] == "threadId"
     assert first["session"] and first["session"] != second["session"]
     assert "conversation-one" not in first["session"]
     assert whoami(token, {"threadId": "conversation-one"})["session"] == first["session"]
     web = whoami(token, {"openai/session": "web-chat"})
-    assert web["session_source"] == "openai/session" and not web["thread_id_present"]
+    assert web["session_source"] == "openai/session" and not web.get("thread_id_present")
     assert web["session"] and not web.get("session_identity")
     def claude(chat, call_id):
         return whoami(token, {"com.anthropic/session": chat, "claudecode/toolUseId": call_id})
     a = claude("chat-a", "first")
     b = claude("chat-b", "second")
-    assert a["session_source"] == "com.anthropic/session" and not a["thread_id_present"]
-    assert a["agent_id"] == b["agent_id"] == first["agent_id"]
+    assert a["session_source"] == "com.anthropic/session" and not a.get("thread_id_present")
+    assert a["agent"] == b["agent"] == first["agent"]
     assert a["session"] and b["session"] and a["session"] != b["session"]
     assert "chat-a" not in a["session"] and not a.get("session_identity")
     assert claude("chat-a", "third")["session"] == a["session"]

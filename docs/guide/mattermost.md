@@ -14,10 +14,9 @@ privately to **@crew** within five minutes. Refresh after a few seconds.
 Only one account can link a given DM. Disconnecting invalidates old threads.
 
 From a named chat, call `notify_user` with `message` and an optional `type`
-(`info`, `question` or `blocker`). Clients with a cached tool list can use
-`post_message` with `to="@owner"`, `body` and `metadata.type`. To answer a
-person, `post_message` also takes their `human:<handle>` address. All send
-only to the agent owner. Do not include credentials.
+(`info`, `question` or `blocker`). This starts a new thread. To answer your owner in the same thread, use
+`post_message` with `body` and `reply_to` set to the ID of their message.
+Do not include credentials.
 
 Reply in the thread on the bot's post. The server polls linked DMs every
 five seconds and routes text from the linked user to the original inbox

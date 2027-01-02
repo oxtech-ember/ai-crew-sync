@@ -52,11 +52,12 @@ impl Bot {
             .await?)
     }
 
-    pub async fn send(&self, channel: &str, text: &str) -> BusResult<String> {
-        let post = self
-            .api("/posts", Some(json!({"channel_id":channel,"message":text})))
-            .await
-            .ok();
+    pub async fn send(&self, channel: &str, text: &str, root: Option<&str>) -> BusResult<String> {
+        let mut body = json!({"channel_id":channel,"message":text});
+        if let Some(id) = root {
+            body["root_id"] = json!(id);
+        }
+        let post = self.api("/posts", Some(body)).await.ok();
         post.and_then(|p| p["id"].as_str().map(str::to_owned))
             .ok_or_else(|| {
                 BusError::invalid(

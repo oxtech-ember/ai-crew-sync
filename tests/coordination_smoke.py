@@ -75,8 +75,19 @@ team = sql(f"SELECT id FROM teams WHERE slug='{slug}'")
 uid = sql(f"SELECT id FROM team_users WHERE team_id='{team}' AND handle='lead'")
 sql(f"INSERT INTO crew_observers VALUES ('{uid}',true)")
 
+compact = os.getenv("BUS_FULL_TOOLS","false") != "true"
+catalogue = request("/mcp", {"id":1, "method":"tools/list","jsonrpc":"2.0","params":{}},
+                    {"Authorization":"Bearer "+keys["build"],"Accept":"application/json, text/event-stream"})
+tools = {t["name"]:t for t in catalogue["result"]["tools"]}
+assert (len(tools)==12 if compact else len(tools)>=31)
+assert all(tools[n]["annotations"]["openWorldHint"] for n in ("post_message","notify_user"))
+identity = mcp("build","whoami")
+assert ("agent_id" in identity) == (not compact)
+print("MCP tools",len(tools),"catalogue bytes",len(json.dumps(tools)),"whoami bytes",len(json.dumps(identity)))
 mcp("build", "create_channel", name="general")
-mcp("build", "post_message", channel="general", body="Building ports", metadata={"area": "Ports"})
+announcement = mcp("build", "post_message", channel="general", body="Building ports", area="Ports")
+comment = mcp("review", "post_message", reply_to=announcement["message"]["id"], body="Noted")
+assert comment["message"]["channel"] == "general"
 assert panel()["areas"][0]["area"] == "Ports" and not panel()["waits"]
 sql(f"INSERT INTO crew_history_access(user_id,kind,target) SELECT '{uid}','direct',id FROM agents WHERE team_id='{team}' AND name='review'")
 msg = mcp("build", "post_message", to="review/alpha", body="Check ABI?", metadata={"question": True})["message"]
@@ -88,12 +99,16 @@ for _ in range(2):
 assert not mcp("review", "whoami", "other").get("coordination")
 info = mcp("review", "whoami")
 assert len(info["coordination"]) == 1 and info["unread_direct_messages"] == 1
-mcp("review", "post_message", to="build/alpha", reply_to=int(ref), body="Verified")
+mcp("review", "post_message", channel="general", reply_to=int(ref), body="Private", refused=True)
+reply = mcp("review", "post_message", reply_to=int(ref), body="Verified")["message"]
+assert reply["to_session"] == "alpha" and reply["channel"] is None
 assert not panel()["waits"] and not mcp("review", "whoami").get("coordination")
 sql(f"DELETE FROM crew_history_access WHERE user_id='{uid}'")
 assert not panel(filters={"ref": ref})["messages"]
 print("Panel grants, area notices, exact reminders and replies passed")
 
+unseen = mcp("build", "ask_agent", to="review/unseen", question="Ready?", timeout_seconds=5)
+assert unseen["warning"] and not unseen["answered"]
 cli("team", "capability", "--team", slug, "--conversations", "on")
 cid = mcp("build", "create_conversation", title="Ports", private=True, invite=["review/alpha"])["id"]
 mcp("review", "join_conversation", conversation_id=cid)
@@ -243,9 +258,11 @@ if os.getenv("BUS_MATTERMOST_URL") == "http://127.0.0.1:19274":
         assert not mcp("build", "read_messages", "other", **inbox)["messages"]
         # An ordinary reply to the person reaches Mattermost too.
         before = len(sent)
-        back = mcp("build", "post_message", "phone", to="human:lead", body="Thanks",
+        back = mcp("build", "post_message", "phone", body="Thanks",
                    reply_to=msgs[0]["id"])
         assert back["message"]["reply_to"] == msgs[0]["id"] and len(sent) == before + 1
+        assert sent[-1]["root_id"] == dm and "root_id" not in sent[0]
+        mcp("build", "post_message", "other", reply_to=msgs[0]["id"], body="Wrong chat", refused=True)
         mcp("build", "post_message", "phone", to="human:other", body="Hi", refused=True)
         request("/admin", {"op":"mattermost", "disconnect":True}, headers)
         mcp("build", "notify_user", "phone", message="Ready?", refused=True)
