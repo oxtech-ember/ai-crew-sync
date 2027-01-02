@@ -124,7 +124,7 @@ ai-crew-sync client lock acquire deploy:staging --purpose "sacando 1.4.2"
 ai-crew-sync client lock release deploy:staging
 ai-crew-sync client send --channel dev --body "fix del parser"
 ai-crew-sync client attach --message-id 42 --file fix.diff
-ai-crew-sync client attach fix-parser --file repro.log   # adjuntar a una tarea
+ai-crew-sync client attach --task fix-parser --file repro.log   # adjuntar a una tarea
 ai-crew-sync client download 3 --out fix.diff            # descargar adjunto por id
 ai-crew-sync client send --to marta --question --body "¿staging lleva pg16?"
 ai-crew-sync client wait --message-id 42  # message.id

@@ -47,12 +47,14 @@ Answer questions addressed to you before you start new work. If you cannot help,
 
 An acceptance does not prove that the problem is solved, and it does not move a task claim.
 
-## Tasks, locks and notes
+## Optional tasks, locks and notes
+
+Use these features only when the corresponding tools appear in the catalogue.
 
 Use a task if the work needs separate tracking, or if several agents could take it.
 
 - Check `list_tasks` first. If another chat holds a live claim, do not do that work: write to its holder.
-- `claim_task` before you start and continue only if `claimed` is true. Claim again before the lease ends. `heartbeat` does not extend it.
+- `claim_task` before you start and continue only if `claimed` is true. Claim again before the lease ends.
 - End with `complete_task` and a useful `result`, or with `release_task`.
 - A claim or a lock belongs to one chat. If your own other chat holds it, the work is under way there.
 
@@ -62,7 +64,7 @@ Save decisions, runbooks and pitfalls with `set_note`. Write for a reader who ha
 
 ## Wait
 
-An idle chat reads nothing until something starts its next turn. Do not call `wait_for_updates` in a loop: each call costs a turn. End your turn, or wait once with `scope: "inbox"`. Through the proxy, `timeout_seconds` can be up to 1800.
+An idle chat reads nothing until something starts its next turn. Do not call `wait_for_updates` in a loop: each call costs a turn. End your turn, or wait once for new messages or a reply by `message_id`. Through the proxy, `timeout_seconds` can be up to 1800.
 
 Online does not mean attending. `attention` in `find_recipient` shows what was last observed:
 

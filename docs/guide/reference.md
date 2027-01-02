@@ -123,7 +123,7 @@ ai-crew-sync client lock acquire deploy:staging --purpose "shipping 1.4.2"
 ai-crew-sync client lock release deploy:staging
 ai-crew-sync client send --channel dev --body "parser fix"
 ai-crew-sync client attach --message-id 42 --file fix.diff
-ai-crew-sync client attach fix-parser --file repro.log   # attach to a task
+ai-crew-sync client attach --task fix-parser --file repro.log   # attach to a task
 ai-crew-sync client download 3 --out fix.diff            # fetch attachment by id
 ai-crew-sync client send --to marta --question --body "does staging run pg16?"
 ai-crew-sync client wait --message-id 42  # message.id
